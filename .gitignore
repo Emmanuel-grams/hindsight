@@ -16,9 +16,11 @@ assets/fonts/
 build/
 dist/
 
-# never: settings or keys of anyone's
+# never: settings or keys of anyone's (the release key lives outside the project; this is in case a backup lands here)
 *.env
 .env*
+*.key
+*release-key*
 
 # installers: published as GitHub releases, not kept in the source
 releases/

@@ -209,9 +209,26 @@ needs no administrator rights (it installs for you alone unless you choose every
 sign in, and leaves your clips, recordings and settings in place when it is uninstalled.
 
 Looking for a newer version: Settings › About › Look for updates (off at first) asks GitHub once a day for the newest
-release's number, and *Look now* asks at once; nothing else leaves the PC. The version is `VERSION` in
-`egrec\updates.py`; `installer\make_installer.ps1` takes it from there. A release is tagged `v<version>`, with
-`Hindsight-Setup-<version>.exe` attached.
+release's number, and *Look now* asks at once; nothing else leaves the PC. A newer version is only offered when its
+installer comes with `Hindsight-Setup-<version>.exe.sig`: its version, size and SHA-256, signed with Hindsight's release
+key (Ed25519, `egrec\ed25519.py`; the public half is `PUBLIC_KEY` in `egrec\updates.py`). So whoever could publish a
+release here still couldn't offer an installer of their own, or pass an old one off as new.
+
+### Making a release
+
+The version is `VERSION` in `egrec\updates.py`; the installer and About take it from there.
+
+```powershell
+installer\make_installer.ps1 -Build
+.venv\Scripts\python.exe tools\release.py sign
+.venv\Scripts\python.exe tools\release.py publish --notes-file notes.md
+```
+
+`sign` writes the `.sig` beside the installer in `releases\`; `publish` checks it as Hindsight will, then makes the
+GitHub release `v<version>` with both files. The release key lives outside the project, in
+`%LOCALAPPDATA%\Hindsight release\release-signing.key`, encrypted for the Windows account that made it (DPAPI).
+`tools\release.py backup FILE` writes it out for safe keeping and `restore FILE` takes it back on another PC; without it
+no update can be signed, and copies already out there would need one update by hand.
 
 ## When something goes wrong
 
@@ -223,6 +240,8 @@ the log if you're happy to share it: it holds file paths, which can include your
 ## Checks
 
 - `tests\test_audio.py`: the sound layer on this PC's real devices (capture modes, loopback, meter, analysis, WAV).
+- `tests\test_updates.py`: the update check's signatures (RFC 8032's examples, every kind of change to a signed
+  installer refused, unsigned and swapped installers not offered), with no network.
 - `tools\mic_check.py`: the microphone test against takes with known values (a good microphone, a quiet one in a noisy
   room, Bluetooth headsets at 8 and 16 kHz, mains hum).
 - `tools\sync_test.py`: sound against picture in a clip the running Hindsight saves (a square flashes as a beep plays).
