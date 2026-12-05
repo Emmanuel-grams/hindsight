@@ -1,0 +1,27 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Downloaded or compiled by setup.ps1 (FFmpeg, libmpv, egcapture.dll; about 300 MB)
+bin/
+
+# EG Tessel (SIL OFL 1.1) and its OFL.txt, copied from the EG font family folder by tools/copy_fonts.ps1: shipped with
+# the program, but its home is the font project, not this source
+assets/fonts/
+*.ttf
+*.otf
+
+# Build output and previews (build.ps1, tools/shot.py)
+build/
+dist/
+
+# never: settings or keys of anyone's
+*.env
+.env*
+
+# installers: published as GitHub releases, not kept in the source
+releases/
+
+# logs
+*.log

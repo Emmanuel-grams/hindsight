@@ -1,0 +1,220 @@
+# Hindsight
+
+A light recorder and clipper for Windows, in the EG family's look: instant replay you can save with one key, screen and
+window recording, a clip editor, and a microphone test that measures your sound without changing a single sample.
+
+## What it does
+
+- **Instant replay.** Keeps the last 15 seconds to 20 minutes on the disk while you play (or a length of your own, from
+  10 seconds to 3 hours: type `2:30`, `5m` or `1:00:00`); `Alt+F10` saves it as a clip. Clips are joined from one-second
+  pieces in one go, without being encoded again, and the file is written once (its index goes in room kept at the
+  front), so saving takes a moment and loses nothing: a 45-second clip in 0.2 s (1.7 s before), on the Clips page
+  0.8 s after the key. Saves one after another queue and are written one at a time, so the drive isn't asked for several
+  files at once. Settings › Instant replay › Kept on chooses the drive the pieces are written to: a fast one with room to
+  spare, or Kept in memory (up to 1 to 4 GB) for no writing to the disk at all. Save the last 30 seconds and Save the
+  last 2 minutes are keys of their own, and a clip can keep a few seconds after its key ("what happened next").
+- **Instant replay goes on through changes.** A setting changed on the Capture page or in Settings, a game starting or
+  ending (Leave out overlays) or FFmpeg stopping starts capture again, and the replay keeps what it holds: a clip joins
+  the pieces from before and after, with a cut where capture started again (measured: a 41-second clip across it, no
+  frame lost, about 25 ms of sound left out at the cut). PC sound or the microphone turned off and on, or another device
+  in the same format, is taken as capture runs. A change that makes another kind of picture or sound (size, frame rate,
+  quality, encoder, sound tracks added, how every screen is put together) can't be joined to what's held, so the replay
+  starts over: Hindsight asks first, with a button that saves it as a clip and then makes the change (Settings › Instant
+  replay › Ask before it starts over).
+- **Recording.** `Alt+F9` starts and stops, `Alt+Shift+F9` pauses and carries on (the paused part is left out, to the
+  second). A screen, a single window (Windows Graphics Capture), a part of a screen (drawn once, with Enter to take it),
+  every screen at once, or a capture card; at its own size or smaller. Smaller is made on the graphics card when the
+  encoder is too (Windows Graphics Capture; measured 1080p to 720p at 60 fps: 0.39 s of processor time in 6 s, against
+  2.33 s on the processor). Long recordings can be split into a new file every 30 or 60 minutes or 4 GB, so one fault
+  can't take hours with it. A key records sound only (PC sound, programs and microphone, no picture).
+- **Only when you play.** Instant replay on only while a game runs, or each game recorded from start to end; programs
+  can be left out of or added to what counts as a game. Settings for each game give a game its own frame rate, quality
+  and size, used while it runs (Settings › Instant replay).
+- **Frame rate.** 30 to 240 fps, or Native: the refresh rate of the screen that's recorded, up to 240 (Windows' screen
+  capture gives no more). Variable frame rate keeps a frame only when the picture changes, so a still screen takes
+  almost no room (a key frame every second, so it still cuts well). The screen is grabbed four times as often as it's
+  recorded and the grab nearest each frame's moment is kept, so at 60 fps no picture is lost or shown twice (measured
+  on one screen: 60 new pictures a second; grabbed at just 60, about one in ten was a repeat). FFmpeg gets Windows'
+  1 ms timer (`bin\egtimer.dll`) and keeps it while it has no window: without it, a grab could wait for Windows' next
+  15.6 ms tick, and a frame was shown twice two or three times every 10 seconds. With it, a 240 Hz screen asked for 240
+  grabs a second gave 239 (about 160 before), so higher rates keep more of what a game draws. FFmpeg runs a step above
+  normal priority, so a game that keeps every processor core busy can't hold a grab back: with every core busy, picture
+  in picture showed 18 to 36 frames twice in 10 seconds instead of 81 to 199 (one screen: none either way), and the
+  load lost nothing.
+- **Every screen at once.** Side by side, one above the other, picture in picture, or the screen you're using. Picture
+  in picture and "the screen you're using" follow you: when you click a window on the other screen, that screen becomes
+  the big one, as it happens, in the recording too. Each screen is grabbed on its own, still or not, so the recording
+  stays smooth, always at a constant frame rate (two 1080p screens at 60 fps, 10-second runs read back frame by frame:
+  one screen, side by side and "the screen you're using" showed no frame twice in 18 runs; picture in picture once in
+  five, and up to seven times in 10 s while the graphics card was busier). "The
+  screen you're using" stays on the graphics card when the screens are the same size and the encoder is NVENC (about a
+  quarter of one core); the others are put together by the processor (two 1080p60 screens: about two cores), and each
+  picture is first copied off the graphics card, which waits when a game keeps the card busy.
+  A screen on a second graphics card gives a picture only when it changes, so while it's still, the recording waits.
+- **HDR.** When Windows shows a screen in HDR, it can be recorded in HDR: 10-bit HEVC or AV1 with HDR10 colour tags.
+  Off, it's recorded in SDR, as most people see it. Exports for sharing turn HDR clips into SDR, so they look right
+  everywhere.
+- **Webcam.** Your camera in the recordings and clips: dragged anywhere (it snaps to the corners, edges and middle),
+  its size, mirrored, zoomed in, as it is or rounded, square or round, with a thin border. Its background can be taken
+  out: a green screen, a plain wall (from a picture of the wall taken in Settings › Camera, with you out of it), or
+  anything behind you, found by a person model on the graphics card (Robust Video Matting through DirectML, in a helper
+  process: 30 fps at 640 × 360 to 1280 × 720, about 320 MB of memory and half a core while capture runs with it). Its
+  timing can be moved, as most cameras are a little late. If the camera stops or is taken by another program,
+  recording carries on without it.
+- **Capture card.** A console's picture through a capture card, as a source of its own: its picture modes (size, frame
+  rate, format) and its sound on a track of its own, with a volume, its timing and a switch to hear it on this PC.
+- **Clicks and keys.** For tutorials: a ring where you click (a colour for each button) and the keys you press in a
+  corner, in recordings of a screen. Off at first.
+- **The graphics card does the work.** NVIDIA NVENC, AMD AMF or Intel Quick Sync, found by trying each one; H.264, HEVC
+  or AV1. The processor (x264) only when there's no other way. Settings › Video › Advanced encoding: constant quality,
+  around a bitrate or a steady bitrate; key pictures every 0.5, 1 or 2 seconds; speed against quality, B-frames and
+  look-ahead. When the encoder falls behind, the Capture page says frames are being lost and what to change. Sound as
+  192 kbit/s AAC (up to 320) or FLAC, the sound as it was captured.
+- **Microphone off and push to talk.** `Alt+F7` turns the microphone off and on (its track stays, silent). Push to
+  talk: the microphone is heard only while you hold a key or a mouse side button, and a quarter of a second after.
+- **A clean voice.** Background noise taken out lightly (steady hiss) or strongly (RNNoise: fans, keyboards and hum go,
+  the voice stays); a noise gate whose level comes from the Microphone page's test; quiet words louder and loud ones
+  not clipped; less rumble, a clearer voice, softer S sounds. Hear the microphone in your headphones as it's recorded.
+  The game and music can go down while you talk (in the mix track only). A second microphone gets a track of its own,
+  and PC sound, each microphone and the camera can each be moved in time (−1000 to +1000 ms), for a late Bluetooth
+  headset.
+- **Sound kept apart.** The mix, the PC's sound and the microphone as named tracks of their own, so the balance can be
+  changed later. The game gets a track of its own too (the program in full screen, or in front and playing sound), and
+  so does each program under PC sound on the Capture page, found there or added, such as Discord or Spotify, six, eight
+  or twelve at a time: Windows hands over each program's own sound (process loopback, Windows 10 2004 or later). A clip
+  keeps only the programs' tracks with a program heard in it, named after it ("Spotify", or "Spotify and Discord" when
+  one followed the other). A program that starts playing gets its track as soon as Windows says it opened sound; one
+  more than there are places for stays in PC sound. Settings › Sound › Each program on its own track turns this off.
+  Sound and picture share one clock (measured: within a frame).
+- **Each program's volume in recordings.** Under PC sound on the Capture page, the programs playing sound are listed on
+  their own, each with a meter of how loud it is in the recordings, a volume from 0 to 200 % and a switch to leave it
+  out; one that isn't listed can be added. What you hear doesn't change. While one is turned up, down or off, PC sound
+  is made of the programs' own sound, mixed in `egcapture.dll`, so Windows' own sounds (notifications) are left out
+  (measured with Spotify: 200 % gave +6.0 dB, 100 % 0.0 dB, off silence).
+- **Preview and picture in picture.** The Capture page shows what's being captured, live (about 25 ms behind the
+  screen at 120 fps; 60 or 30 fps use less), small beside the page or big across it. Pop it out into a small window
+  that stays on top of every app, never takes the focus from a game, keeps its shape when resized, and is never
+  recorded. Hindsight's own windows are left out of recordings, clips and screenshots too. Record Hindsight's windows
+  (on the Capture page and in Settings › Video, off at first) puts them in, and lets Hindsight be chosen as the window
+  to capture.
+- **Leave out overlays.** While a game fills the screen, only the game's own window is recorded, so overlay windows,
+  notifications and other programs on top of it aren't. Overlays a game draws into its own picture (Steam's) can only be
+  turned off in their own settings.
+- **Markers and screenshots.** `Alt+F8` marks a moment, `Alt+F12` saves a picture.
+- **Clips page.** Every clip, recording, screenshot, voice take and sound file, with search, filters and stars. Choose
+  two or more and join them into one video (as they are when they match, in a moment; encoded again when they don't;
+  with a short crossfade if you like), or save each with one choice (all for Discord, say). Delete goes to the Recycle
+  Bin, with Undo.
+- **The editor** plays frame-exact, shows a filmstrip and the sound's shape, and has the clip's sound under the
+  timeline, as on the Capture page: PC sound with each program in it, and the microphone, each with a meter as the
+  clip plays, a volume from 0 to 200 %, a switch, and a button to hear it alone. Turning a program up, down or off makes
+  PC sound out of the programs' own tracks, as recording does. What you hear is what *What you hear* saves; a part can
+  also keep every track, one of them, or no sound. Each track can be cleaned up (the voice filters above), moved in
+  time, and turned up, down or silent in parts of the clip; music can go under it. Parts can be taken out of the
+  middle, and saved as one. The picture can be zoomed in on one part, coloured (brighter, contrast, colour, or a LUT
+  file) and sharpened, with text on it in EG Tessel; captions come from what's said (whisper.cpp on this PC, a 148 MB
+  speech model downloaded the first time), as a track or drawn on the picture. Fades at the ends, as loud as videos
+  online (−14 LUFS), smooth slow motion, a frame saved as a picture. It saves a part:
+  - *Same quality*: no new encoding, instant (the cuts fall on key pictures).
+  - *High quality*: cut to the exact frame, encoded again.
+  - *For sharing*: Discord (under 20 MB), Discord with Nitro Basic (50 MB) or Nitro (500 MB), WhatsApp (720p, under
+    100 MB), email (under 18 MB, for a 25 MB mail), X (1080p, under 512 MB; 2:20 without Premium), YouTube (the bitrate
+    YouTube recommends), TikTok, Shorts and Reels (upright 1080 × 1920), or a size of your own. Lower sizes and frame
+    rates are chosen only when the size limit asks for them, and the file is checked against the limit. High quality
+    and YouTube can be HEVC or AV1 (smaller files); any of them at most 1440p, 1080p or 720p, and 30 or 60 fps.
+  - *GIF*: 320, 480 or 640 px wide, 10 to 25 fps, with a palette made for the clip.
+  - *Sound only*: what you hear, one track, or each track in a file of its own, as MP3, M4A, WAV or FLAC. One track as
+    M4A at normal speed is copied as it was recorded, with no new encoding.
+  - *Upright 9:16*, cropped (drag to choose the part; the player shows it as you drag) or with blurred sides; and
+    0.25×, 0.5× or 2× speed, the sound kept at its pitch.
+- **Storage limit.** Settings › Files keeps clips and recordings under a size (25 GB to 1 TB) or for a time (a week to a
+  year): past it, the oldest go to the Recycle Bin. Starred ones, the one that's open and anything just saved stay.
+- **Controller buttons.** The keys that work everywhere can also be buttons held together on an Xbox controller (or one
+  that works like one): `View + A`, say. Windows is asked about the controller only while a button is set.
+- **Microphone page.** A live meter and spectrum, and an 11-second test: first the room, then your voice. It tells you in
+  plain words what's right and what to change: how loud you are, the background, voice over background, clipping, the
+  highest sound (a Bluetooth headset shows up here), mains hum, the real bit depth, left and right. Shared, Raw (without
+  Windows' effects) or Exclusive (bit for bit). Voice recordings are saved as WAV or FLAC, in the microphone's own
+  format; a FLAC is kept only after it decodes to exactly the same samples.
+- **Quiet when it's idle.** With instant replay off and the window closed it uses no processor time at all. With instant
+  replay on: about 7 % of one core for Hindsight and 4 % for the encoder (NVENC, 1080p).
+- **When something is saved**, a small note in the corner of the screen (it's left out of the recordings) and a short
+  chime. Both can be turned off.
+- **The EG look.** EG Tessel, Dark, Graphite, Midnight, Light and high contrast, seven accent colours, Windows 11 motion.
+
+Nothing you record leaves your PC.
+
+## Keys
+
+| | |
+|---|---|
+| `Alt+F10` | Save a clip |
+| `Alt+F9` | Start or stop recording |
+| `Alt+Shift+F9` | Pause or resume recording |
+| `Alt+F7` | Microphone off or on |
+| `Alt+Shift+F10` | Turn instant replay on or off |
+| `Alt+F8` | Mark a moment |
+| `Alt+F12` | Take a screenshot |
+| `Ctrl+1` `Ctrl+2` `Ctrl+3` | Capture, Clips, Microphone |
+| `Ctrl+,` | Settings |
+
+In the editor: `Space` plays, `J` `K` `L`, the arrows step a frame (with `Shift` a second, with `Ctrl` five), `Home`
+and `End`, `I` and `O` set the part, `[` and `]` go to its ends, `Ctrl+S` saves it, `Esc` goes back to the clips. On the
+Clips page: `Del` deletes, `F2` renames, `Ctrl+C` copies the file, `Ctrl+F` searches.
+
+Every one of them can be changed in Settings › Keys: click a key, then press the new one. Any key works, alone or with
+`Ctrl`, `Alt`, `Shift` or `Win`, including `Del`, `Ins`, `Home`, the number pad, `F13`–`F24`, `Print Screen` and the media
+keys. An action can have two keys (`J` or `Ctrl+Left`), × turns a key off, ↻ puts the usual one back, and Hindsight
+tells you when a key is already used by another program. A key another action has moves to the one you're setting, and
+a note says so, with Undo. The search box at the top of Settings finds any setting by its words ("bitrate", "webcam",
+"start over").
+
+## Where files go
+
+`Videos\Hindsight`, with `Clips`, `Recordings`, `Screenshots`, `Microphone` and `Exports` inside (Settings › Files
+changes it). Settings are in `%APPDATA%\Hindsight`.
+
+Hindsight was called EG Recorder until December 2026. The first time Hindsight starts, it closes a copy of EG Recorder
+that is still open and moves its settings and its `Videos\EG Recorder` folder across, clips, stars and all.
+
+## Running from source
+
+```powershell
+powershell -ExecutionPolicy Bypass -File setup.ps1
+.venv\Scripts\pythonw.exe run.pyw
+```
+
+`setup.ps1` makes the Python environment, compiles `bin\egcapture.dll` (the sound layer, `native\egcapture.c`: the
+devices, each program's own sound, and the mix of programs at their own volumes) and
+`bin\egtimer.dll` (Windows' 1 ms timer inside the recording FFmpeg, loaded as a frei0r plugin, `native\egtimer.c`) with
+Zig, and downloads FFmpeg and libmpv into `bin` (each checked against its published SHA-256), whisper.cpp into
+`bin\whisper` (captions), and two models: the noise model for voices (`bin\bd.rnnn`, RNNoise, 300 KB) and the camera's
+person model (`bin\rvm_mobilenetv3_fp16.onnx`, Robust Video Matting, 7.5 MB), each checked against the SHA-256 written
+in `setup.ps1`. EG Tessel is copied from the EG font family folder beside this one; without it Hindsight uses Segoe UI.
+The person model runs on ONNX Runtime with DirectML (`onnxruntime-directml` and `numpy`, in `requirements.txt`), in a
+helper process: Hindsight started again with `--person-key`.
+
+`build.ps1` makes `dist\Hindsight\Hindsight.exe`, which needs no Python, and `installer\make_installer.ps1` turns
+that into `releases\Hindsight-Setup-1.0.0.exe` with Inno Setup 7 (`-Build` runs `build.ps1` first). The installer
+needs no administrator rights (it installs for you alone unless you choose everyone), can start Hindsight when you
+sign in, and leaves your clips, recordings and settings in place when it is uninstalled.
+
+Looking for a newer version is built in but switched off: `URL` in `egrec\updates.py` is empty until there's a place
+the releases are published (a GitHub releases address works as it is). With an address, Settings › About gets a switch
+to look once a day, and a button to look now; it asks only for the newest version's number.
+
+## Checks
+
+- `tests\test_audio.py`: the sound layer on this PC's real devices (capture modes, loopback, meter, analysis, WAV).
+- `tools\mic_check.py`: the microphone test against takes with known values (a good microphone, a quiet one in a noisy
+  room, Bluetooth headsets at 8 and 16 kHz, mains hum).
+- `tools\sync_test.py`: sound against picture in a clip the running Hindsight saves (a square flashes as a beep plays).
+  Measured on one screen at 60 fps: every flash and beep paired, the sound about one frame after the picture (a median
+  of 12 to 18 ms over four runs). Every screen side by side: the same (16 ms, two runs). Since FFmpeg grabs on time
+  (the 1 ms timer): 20 to 29 ms, three runs.
+
+## Licence
+
+GNU GPL 3 (LICENSE). FFmpeg and libmpv are GPL builds; EG Tessel is under the SIL Open Font License 1.1; whisper.cpp
+and ONNX Runtime are under the MIT licence; the person model (Robust Video Matting) is under the GNU GPL 3; the noise
+model's author says it isn't subject to copyright. `build.ps1` puts each licence in `licenses`.

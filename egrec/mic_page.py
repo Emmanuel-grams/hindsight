@@ -1,0 +1,1053 @@
+"""Microphone: how it sounds, measured without loss. A live meter and spectrum, a guided test (quiet, then talking) that
+says in everyday words what is right and what to change, and recording the voice exactly as the microphone sends it."""
+from __future__ import annotations
+
+import math
+import os
+import subprocess
+import threading
+import time
+
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QFontMetrics, QLinearGradient, QPainter, QPainterPath, QPen
+from PySide6.QtWidgets import (QApplication, QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QProgressBar, QScrollArea,
+                               QSizePolicy, QVBoxLayout, QWidget)
+
+from . import audio, look
+from .chrome import BAND
+from . import eg_theme as theme
+from .widgets import Badge, LevelMeter, RoundAction, Segmented, accent_button, button, card
+
+MODES = [
+    ("Shared", "What every app hears: Windows' format, with any sound effects Windows adds."),
+    ("Raw", "Shared, but without Windows' effects (noise suppression, echo cancelling, boost): what the microphone itself sends."),
+    ("Exclusive", "Hindsight alone uses the microphone, in its own format, bit for bit. Other apps can't hear it meanwhile."),
+]
+QUIET, TALK = 3.0, 8.0
+GOOD, WARN, BAD, INFO = "good", "warn", "bad", "info"
+
+
+def db(v: float) -> str:
+    return "–∞" if v <= -150 else f"{v:.1f}"
+
+
+# ---------------------------------------------------------------- drawings
+
+class Spectrum(QWidget):
+    """Level by frequency (log scale, 20 Hz – 20 kHz): one or two curves, filled under the first."""
+
+    LOW = -110.0
+
+    def __init__(self, height: int = 150):
+        super().__init__()
+        self.setMinimumHeight(height)
+        self.curves: list[tuple[list[float], str]] = []    # (dB values over log frequency, role: accent | dim)
+        self.fmin, self.fmax = 20.0, 20000.0
+        self.marker: float | None = None                   # a frequency to point at (the bandwidth's edge)
+        theme.notifier.changed.connect(self.update)
+
+    def set_curves(self, curves, fmax: float = 20000.0):
+        self.curves = [(c, r) for c, r in curves if c]
+        self.fmax = fmax
+        self.update()
+
+    def _x(self, f: float, r: QRectF) -> float:
+        return r.left() + math.log(f / self.fmin) / math.log(self.fmax / self.fmin) * r.width()
+
+    def _y(self, v: float, r: QRectF) -> float:
+        return r.top() + (max(self.LOW, min(0.0, v)) / self.LOW) * r.height()
+
+    def paintEvent(self, e):
+        k = theme.tokens()
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r = QRectF(32, 6, self.width() - 38, self.height() - 24)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(k.field)
+        p.drawRoundedRect(r.adjusted(-4, -4, 4, 4), 6, 6)
+        cap = theme.font("Caption")
+        cap.setPixelSize(10)
+        p.setFont(cap)
+        for v in (-20, -40, -60, -80, -100):
+            y = self._y(v, r)
+            p.setPen(QPen(k.line, 1))
+            p.drawLine(QPointF(r.left(), y), QPointF(r.right(), y))
+            p.setPen(k.text3)
+            p.drawText(QRectF(0, y - 7, 28, 14), int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter), str(v))
+        fm = QFontMetrics(cap)
+        last = -1e9
+        for f, t in ((50, "50"), (100, "100"), (200, "200"), (500, "500"), (1000, "1k"), (2000, "2k"), (5000, "5k"),
+                     (10000, "10k"), (20000, "20k")):
+            if f > self.fmax:
+                continue
+            x = self._x(f, r)
+            p.setPen(QPen(k.line, 1))
+            p.drawLine(QPointF(x, r.top()), QPointF(x, r.bottom()))
+            w = fm.horizontalAdvance(t)
+            left = min(x - w / 2, self.width() - w - 1)        # the last one stays inside the edge
+            if left < last + 6:                                 # no label on top of another
+                continue
+            last = left + w
+            p.setPen(k.text3)
+            p.drawText(QRectF(left, r.bottom() + 4, w + 1, 14), int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), t)
+        for i, (vals, role) in enumerate(self.curves):
+            n = len(vals)
+            if n < 2:
+                continue
+            col = k.accent if role == "accent" else k.text3
+            path = QPainterPath()
+            for j, v in enumerate(vals):
+                x = r.left() + j / (n - 1) * r.width()
+                y = self._y(v, r)
+                path.moveTo(x, y) if j == 0 else path.lineTo(x, y)
+            if i == 0:
+                fill = QPainterPath(path)
+                fill.lineTo(r.right(), r.bottom())
+                fill.lineTo(r.left(), r.bottom())
+                fill.closeSubpath()
+                g = QLinearGradient(0, r.top(), 0, r.bottom())
+                g.setColorAt(0, theme.alpha(col, .35))
+                g.setColorAt(1, theme.alpha(col, .02))
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(g)
+                p.drawPath(fill)
+            p.setPen(QPen(col, 1.6 if i == 0 else 1.2))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawPath(path)
+        if self.marker and self.fmin < self.marker < self.fmax:
+            x = self._x(self.marker, r)
+            p.setPen(QPen(k.warn, 1.2, Qt.PenStyle.DashLine))
+            p.drawLine(QPointF(x, r.top()), QPointF(x, r.bottom()))
+
+
+class TakeView(QWidget):
+    """The test take: its shape, the quiet part and the talking part marked, the playhead while it plays."""
+    seek = Signal(float)
+
+    def __init__(self):
+        super().__init__()
+        self.setMinimumHeight(84)
+        self.lo: list[float] = []
+        self.hi: list[float] = []
+        self.seconds = 0.0
+        self.quiet = (0.0, 0.0)
+        self.talk = (0.0, 0.0)
+        self.pos: float | None = None
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        theme.notifier.changed.connect(self.update)
+
+    def set_take(self, lo, hi, seconds, quiet, talk):
+        self.lo, self.hi, self.seconds, self.quiet, self.talk = lo, hi, seconds, quiet, talk
+        self.update()
+
+    def mousePressEvent(self, e):
+        if self.seconds:
+            self.seek.emit(max(0.0, e.position().x() / max(1, self.width()) * self.seconds))
+
+    def paintEvent(self, e):
+        k = theme.tokens()
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r = QRectF(self.rect()).adjusted(0, 16, 0, 0)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(k.field)
+        p.drawRoundedRect(r, 6, 6)
+        if not self.seconds:
+            return
+        cap = theme.font("Caption")
+        p.setFont(cap)
+        for (a, b), text, col in ((self.quiet, "Quiet", k.text3), (self.talk, "Talking", k.accent)):
+            xa, xb = a / self.seconds * r.width(), b / self.seconds * r.width()
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(theme.alpha(col, .10))
+            p.drawRect(QRectF(xa, r.top(), xb - xa, r.height()))
+            p.setPen(k.text2)
+            p.drawText(QRectF(xa + 2, 0, xb - xa, 14), int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), text)
+        n = len(self.hi)
+        mid = r.center().y()
+        p.setPen(Qt.PenStyle.NoPen)
+        for i in range(n):
+            x = r.left() + i / n * r.width()
+            lo, hi = self.lo[i], self.hi[i]
+            t = i / n * self.seconds
+            inside = self.talk[0] <= t <= self.talk[1]
+            p.setBrush(theme.alpha(k.accent, .9) if inside else k.text3)
+            top = mid - _height(hi) * (r.height() / 2 - 2)
+            bot = mid + _height(lo) * (r.height() / 2 - 2)
+            p.drawRect(QRectF(x, top, max(1.0, r.width() / n - .4), max(1.0, bot - top)))
+        if self.pos is not None:
+            x = r.left() + self.pos / self.seconds * r.width()
+            p.setPen(QPen(k.text, 2))
+            p.drawLine(QPointF(x, r.top()), QPointF(x, r.bottom()))
+
+
+def _height(v: float) -> float:
+    """Waveform height 0…1 on a -60 … 0 dB scale: a quiet voice still shows, a loud one fills the height."""
+    v = abs(v)
+    return 0.0 if v < 1e-3 else min(1.0, (20 * math.log10(v) + 60) / 60)
+
+
+class _Dot(QWidget):
+    """The 8 px status dot of a tile, in the theme's colour for good / check / bad."""
+
+    def __init__(self):
+        super().__init__()
+        self.setFixedSize(8, 8)
+        self.role = INFO
+
+    def paintEvent(self, e):
+        k = theme.tokens()
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush({GOOD: k.good, WARN: k.warn, BAD: k.bad}.get(self.role, k.text3))
+        p.drawEllipse(QRectF(0, 0, 8, 8))
+
+
+class Tile(QFrame):
+    """One measurement: its name, the value, a dot that says good / check / bad, and one line of advice."""
+
+    def __init__(self, name: str):
+        super().__init__()
+        self.setObjectName("tile")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(12, 10, 12, 10)
+        lay.setSpacing(2)
+        top = QHBoxLayout()
+        top.setSpacing(6)
+        self.dot = _Dot()
+        self.name = theme.label(name, "Caption", "dim")
+        top.addWidget(self.dot)
+        top.addWidget(self.name, 1)
+        lay.addLayout(top)
+        self.value = QLabel("")
+        self.value.setFont(look.tabular("Subtitle"))
+        lay.addWidget(self.value)
+        self.note = theme.label("", "Caption", "dim")
+        self.note.setWordWrap(True)
+        lay.addWidget(self.note)
+        lay.addStretch(1)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
+        self.setMinimumWidth(120)
+        self.role = INFO
+
+    def set(self, value: str, role: str, note: str):
+        self.value.setText(value)
+        self.note.setText(note)
+        self.role = role
+        self.dot.role = role
+        self.dot.update()
+        self.setAccessibleName(f"{self.name.text()}: {value}. {note}")
+
+
+# ---------------------------------------------------------------- what the numbers mean
+
+def fmt_text(fmt) -> str:
+    """(rate, channels, bits, float, valid bits) in words: "48 kHz · 24-bit · mono"."""
+    rate, ch, bits, flt, valid = fmt
+    b = "32-bit float" if flt else f"{valid or bits}-bit"
+    return f"{rate / 1000:g} kHz · {b} · " + {1: "mono", 2: "stereo"}.get(ch, f"{ch} channels")
+
+
+def edge(a: audio.Analysis) -> float:
+    """Where the sound stops (0: it doesn't). The analysis finds the edge in steps of 1/6 octave and gives the step's
+    lower end; the middle of the step is closer (checked with 8 and 16 kHz Bluetooth takes in tools/mic_check.py)."""
+    return a.bandwidth * 1.06 if a.bandwidth > 0 else 0.0
+
+
+def judge(a: audio.Analysis, channels: int, is_float: bool, own_bits: int) -> tuple[str, str, list, list[str]]:
+    """(headline, role, [(tile name, value, role, note)], advice lines). own_bits: the microphone's own detail."""
+    tiles, advice = [], []
+    worst = GOOD
+
+    def mark(role):
+        nonlocal worst
+        order = {GOOD: 0, INFO: 0, WARN: 1, BAD: 2}
+        if order[role] > order[worst]:
+            worst = role
+
+    # how loud the voice is
+    talk = a.talk_level
+    if a.talk_share < 0.08 or talk <= -70:
+        tiles.append(("Talking level", "No voice", BAD, "Nothing louder than the quiet part was heard."))
+        advice.append("Check that this is the microphone you talk into, that it isn't muted, and that its gain isn't at "
+                      "zero. Then test again.")
+        mark(BAD)
+        no_voice = True
+    else:
+        no_voice = False
+        if talk < -40:
+            role, note = BAD, "Much too quiet. Turn the microphone's gain up."
+            advice.append("Your voice is very quiet. Turn up the gain on the microphone (or in Windows' sound settings), or move closer.")
+        elif talk < -30:
+            role, note = WARN, "A little quiet: -30 to -12 is best."
+            advice.append("Your voice is a little quiet. Turn the gain up a bit, or move a little closer.")
+        elif talk > -8:
+            role, note = WARN, "Very loud: little room before it clips."
+            advice.append("Your voice is very loud. Turn the gain down a little so loud moments don't clip.")
+        else:
+            role, note = GOOD, "Clear, with room to spare."
+        mark(role)
+        tiles.append(("Talking level", f"{talk:.0f} dBFS", role, note))
+    # the loudest moment
+    tp = a.true_peak
+    if a.clipped > 0 or tp > -0.3:
+        role, note = BAD, f"It clipped {a.clip_events} time{'s' if a.clip_events != 1 else ''}. That sounds harsh."
+        advice.append("The sound clipped (it went over the top). Turn the gain down until shouting stays below -3 dB.")
+    elif tp > -3:
+        role, note = WARN, "Close to the top. Shouting may clip."
+    else:
+        role, note = GOOD, "Room to spare before it clips."
+    mark(role)
+    tiles.append(("Loudest moment", f"{tp:.1f} dBTP" if tp > -150 else "–", role, note))
+    # the background
+    nf = a.noise
+    if nf > -45:
+        role, note = BAD, "Loud background: fans, traffic, hiss."
+        advice.append("There's a lot of background sound. Move away from fans and computers, or have it taken out: "
+                      "Settings › Sound › Take background noise out.")
+    elif nf > -55:
+        role, note = WARN, "Some background sound."
+    else:
+        role, note = GOOD, "Quiet." if nf < -65 else "Quiet enough."
+    mark(role)
+    tiles.append(("Background", f"{db(nf)} dBFS", role, note))
+    # voice over the background
+    if not no_voice:
+        snr = a.snr
+        role = GOOD if snr >= 35 else WARN if snr >= 22 else BAD
+        note = {GOOD: "Your voice stands well above the background.", WARN: "Your voice is clear, the background is heard.",
+                BAD: "The background is almost as loud as your voice."}[role]
+        if role == BAD:
+            advice.append("Your voice is hardly louder than the background. Get closer to the microphone and make the room quieter.")
+        mark(role)
+        tiles.append(("Voice over background", f"{snr:.0f} dB", role, note))
+    # the brightest sound
+    bw = edge(a)
+    if bw > 0:
+        if bw < 6000:
+            role, note = BAD, "Sounds like a phone."
+            advice.append(f"The sound stops at {bw / 1000:.1f} kHz, so it sounds like a phone call. Bluetooth headsets do this "
+                          "while their microphone is on; a wired or USB microphone sounds much better.")
+        elif bw < 13000:
+            role, note = WARN, "A little dull."
+            advice.append(f"The sound stops at {bw / 1000:.1f} kHz, so it sounds a little dull. Bluetooth headsets in call mode "
+                          "and some webcams do this; a wired or USB microphone sounds clearer.")
+        else:
+            role, note = GOOD, "Full and clear."
+        mark(role)
+        tiles.append(("Highest sound", f"{bw / 1000:.1f} kHz", role, note))
+    elif not no_voice:
+        tiles.append(("Highest sound", "Full range", GOOD, "Nothing cut off at the top."))
+    # hum
+    if a.hum_hz > 0 and a.hum_db > -70:
+        role, note = WARN, "A hum from the mains. Often a cable or a USB port."
+        advice.append(f"There's a {a.hum_hz:.0f} Hz hum. Try another USB port or cable, or keep the cable away from power leads.")
+        mark(WARN)
+        tiles.append(("Hum", f"{a.hum_hz:.0f} Hz", role, note))
+    else:
+        tiles.append(("Hum", "None", GOOD, "No hum from the mains."))
+    # real detail
+    bits = a.resolution
+    if bits and own_bits:
+        if bits > own_bits:
+            role = INFO
+            note = (f"More than its own {own_bits} bits change: Windows adjusts the sound (volume or effects) on the way. "
+                    "Exclusive gets it untouched.")
+        elif bits < own_bits:
+            role, note = INFO, f"It says {own_bits}-bit, but only {bits} bits change."
+        else:
+            role = GOOD
+            note = f"All of its {own_bits}-bit detail arrives, unchanged" + (" (as 32-bit float)." if is_float else ".")
+        tiles.append(("Real detail", f"{bits}-bit", role, note))
+    # sides
+    if channels >= 2:
+        l, r = a.talk_rms
+        if l > -100 and r < l - 30:
+            tiles.append(("Left and right", "Left only", INFO, "Normal for many USB microphones."))
+        elif r > -100 and l < r - 30:
+            tiles.append(("Left and right", "Right only", INFO, "Only the right side has sound."))
+        else:
+            off = abs(l - r)
+            role = GOOD if off < 3 else WARN
+            tiles.append(("Left and right", f"{off:.1f} dB apart", role, "Even." if role == GOOD else "One side is louder."))
+            mark(role)
+    else:
+        tiles.append(("Left and right", "Mono", GOOD, "One channel, as most microphones."))
+    if abs(a.dc[0]) > 0.01 or abs(a.dc[1]) > 0.01:
+        advice.append("The signal sits off centre (DC offset). It's harmless when it's small, but it's often a sign of a "
+                      "cheap sound card.")
+    if a.zeros > 0.02 and not no_voice:
+        advice.append("There were tiny gaps in the sound. Another app may be fighting for the microphone, or the USB port is busy.")
+        mark(WARN)
+
+    head = {GOOD: "Your microphone sounds good", WARN: "Your microphone works; a few things could be better",
+            BAD: "Your microphone needs attention"}[worst]
+    if no_voice:
+        head = "No voice was heard"
+    if not advice:
+        advice.append("Nothing to change. Your voice will sound clear in clips and calls.")
+    return head, worst, tiles, advice
+
+
+# ---------------------------------------------------------------- the page
+
+class MicPage(QWidget):
+    _ready = Signal(object)         # work done on a worker thread, finished here
+
+    def __init__(self, settings, library, notify):
+        super().__init__()
+        self._ready.connect(lambda fn: fn(), Qt.ConnectionType.QueuedConnection)
+        self.setObjectName("page")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
+        self.s, self.library, self.notify = settings, library, notify
+        self.cap: audio.Capture | None = None
+        self.cap_error = ""
+        self.devices: list[audio.Device] = []
+        self.state = "idle"             # idle | quiet | talk | result
+        self.raw = bytearray()
+        self.take: audio.Take | None = None
+        self.take_fmt = None
+        self.analysis = None
+        self.report = ""
+        self.rec = None                 # WavWriter while recording
+        self.rec_started = 0.0
+        self.rec_path = ""
+        self._t0 = 0.0
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, BAND, 0, 0)          # nothing scrolls under the window's buttons
+        scroll = QScrollArea()
+        scroll.setObjectName("pageScroll")
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        outer.addWidget(scroll)
+        body = QWidget()
+        body.setObjectName("pageBody")
+        scroll.setWidget(body)
+        root = QVBoxLayout(body)
+        root.setContentsMargins(28, 40 - BAND, 28, 24)
+        root.setSpacing(16)
+        head = QHBoxLayout()
+        titles = QVBoxLayout()
+        titles.setSpacing(2)
+        titles.addWidget(theme.label("Microphone", "Title"))
+        titles.addWidget(theme.label("Hear how you sound, measured without loss, and record your voice exactly as the "
+                                     "microphone sends it.", "Body", "dim"))
+        head.addLayout(titles, 1)
+        self.badge = Badge("", "dim")
+        self.badge.hide()
+        head.addWidget(self.badge, 0, Qt.AlignmentFlag.AlignTop)
+        root.addLayout(head)
+
+        cols = QHBoxLayout()
+        cols.setSpacing(16)
+        root.addLayout(cols, 1)
+        left = QVBoxLayout()
+        left.setSpacing(16)
+        right = QVBoxLayout()
+        right.setSpacing(16)
+        cols.addLayout(left, 1)
+        cols.addLayout(right)
+
+        # ---- the microphone and how it is opened
+        dc, dl = card()
+        top = QHBoxLayout()
+        ic = QLabel()
+        ic.setPixmap(theme.icon("mic", "accent").pixmap(20, 20))
+        top.addWidget(ic)
+        top.addWidget(theme.label("Which microphone", "Subtitle"))
+        top.addStretch(1)
+        self.refresh_btn = theme.icon_button("refresh", "Look for microphones again", 14)
+        self.refresh_btn.clicked.connect(self._fill_devices)
+        top.addWidget(self.refresh_btn)
+        dl.addLayout(top)
+        self.device = QComboBox()
+        self.device.currentIndexChanged.connect(self._device_changed)
+        dl.addWidget(self.device)
+        self.format = theme.label("", "Caption", "dim")
+        dl.addWidget(self.format)
+        mrow = QHBoxLayout()
+        mrow.addWidget(theme.label("Listen", "Body", "dim"))
+        self.mode = Segmented([m[0] for m in MODES], current=int(settings["mictest_mode"]))
+        self.mode.setFixedWidth(330)
+        self.mode.changed.connect(self._mode_changed)
+        mrow.addWidget(self.mode)
+        mrow.addStretch(1)
+        dl.addLayout(mrow)
+        self.mode_text = theme.label("", "Caption", "dim")
+        self.mode_text.setWordWrap(True)
+        dl.addWidget(self.mode_text)
+        self.error = theme.label("", "Body")
+        self.error.setProperty("role", "bad")
+        self.error.setWordWrap(True)
+        self.error.hide()
+        dl.addWidget(self.error)
+        left.addWidget(dc)
+
+        # ---- the test
+        tc, tl = card()
+        top = QHBoxLayout()
+        ic = QLabel()
+        ic.setPixmap(theme.icon("test", "accent").pixmap(20, 20))
+        top.addWidget(ic)
+        top.addWidget(theme.label("Microphone test", "Subtitle"))
+        top.addStretch(1)
+        tl.addLayout(top)
+        self.test_text = theme.label("", "Body", "dim")
+        self.test_text.setWordWrap(True)
+        tl.addWidget(self.test_text)
+        self.step = theme.label("", "Title")
+        self.step.hide()
+        tl.addWidget(self.step)
+        self.step_bar = QProgressBar()
+        self.step_bar.setRange(0, 1000)
+        self.step_bar.setTextVisible(False)
+        self.step_bar.setFixedHeight(6)
+        self.step_bar.hide()
+        tl.addWidget(self.step_bar)
+        # results
+        self.result = QWidget()
+        rl = QVBoxLayout(self.result)
+        rl.setContentsMargins(0, 4, 0, 0)
+        rl.setSpacing(12)
+        vrow = QHBoxLayout()
+        self.verdict_icon = QLabel()
+        self.verdict_icon.setFixedSize(24, 24)
+        self.verdict = theme.label("", "Subtitle")
+        self.verdict.setWordWrap(True)
+        vrow.addWidget(self.verdict_icon)
+        vrow.addWidget(self.verdict, 1)
+        rl.addLayout(vrow)
+        self.advice = theme.label("", "Body")
+        self.advice.setWordWrap(True)
+        rl.addWidget(self.advice)
+        self.tiles_grid = QGridLayout()
+        self.tiles_grid.setSpacing(8)
+        for c in range(4):
+            self.tiles_grid.setColumnStretch(c, 1)          # four equal columns, whatever the words in them
+        rl.addLayout(self.tiles_grid)
+        self.tiles: list[Tile] = []
+        self.takeview = TakeView()
+        self.takeview.seek.connect(self._play_from)
+        rl.addWidget(self.takeview)
+        rl.addWidget(theme.label("Sound by pitch: your voice (orange) and the quiet part (grey)", "Caption", "dim"))
+        self.take_spectrum = Spectrum(150)
+        rl.addWidget(self.take_spectrum)
+        self.result.hide()
+        tl.addWidget(self.result)
+        brow = QHBoxLayout()
+        brow.setSpacing(8)
+        self.play_btn = button("Play", None, "play")
+        self.play_btn.clicked.connect(self._toggle_play)
+        self.save_btn = button("Save as WAV", None, "save")
+        self.save_btn.clicked.connect(self._save_take)
+        self.copy_btn = button("Copy report", "ghost", "copy")
+        self.copy_btn.clicked.connect(self._copy_report)
+        self.start_btn = accent_button("Start the test")
+        self.start_btn.clicked.connect(self.start_test)
+        self.cancel_btn = button("Stop")
+        self.cancel_btn.clicked.connect(self.cancel_test)
+        for b in (self.play_btn, self.save_btn, self.copy_btn):
+            brow.addWidget(b)
+            b.hide()
+        brow.addStretch(1)
+        brow.addWidget(self.cancel_btn)
+        self.cancel_btn.hide()
+        brow.addWidget(self.start_btn)
+        tl.addLayout(brow)
+        left.addWidget(tc)
+        left.addStretch(1)
+
+        # ---- live
+        lc, ll = card()
+        lc.setFixedWidth(380)
+        top = QHBoxLayout()
+        top.addWidget(theme.label("Live", "Subtitle"))
+        top.addStretch(1)
+        self.live_state = theme.label("", "Caption", "dim")
+        top.addWidget(self.live_state)
+        ll.addLayout(top)
+        self.meter = LevelMeter(channels=2, show_scale=True)
+        ll.addWidget(self.meter)
+        nums = QHBoxLayout()
+        self.n_peak = self._num("Peak")
+        self.n_rms = self._num("Average")
+        self.n_lufs = self._num("Loudness")
+        for w in (self.n_peak, self.n_rms, self.n_lufs):
+            nums.addWidget(w[0])
+        ll.addLayout(nums)
+        self.live_spec = Spectrum(130)
+        ll.addWidget(self.live_spec)
+        right.addWidget(lc)
+
+        # ---- recording the voice
+        rc, rcl = card()
+        rc.setFixedWidth(380)
+        top = QHBoxLayout()
+        top.addWidget(theme.label("Record your voice", "Subtitle"))
+        top.addStretch(1)
+        rcl.addLayout(top)
+        row = QHBoxLayout()
+        row.setSpacing(12)
+        self.rec_btn = RoundAction("record")
+        self.rec_btn.set_kind("record")
+        self.rec_btn.clicked.connect(self.toggle_record)
+        row.addWidget(self.rec_btn)
+        col = QVBoxLayout()
+        col.setSpacing(0)
+        self.rec_time = QLabel("0:00")
+        self.rec_time.setFont(look.tabular("Title"))
+        self.rec_info = theme.label("Lossless, in the microphone's own format.", "Caption", "dim")
+        self.rec_info.setWordWrap(True)
+        col.addWidget(self.rec_time)
+        col.addWidget(self.rec_info)
+        row.addLayout(col, 1)
+        rcl.addLayout(row)
+        frow = QHBoxLayout()
+        frow.addWidget(theme.label("Save as", "Body", "dim"))
+        self.rec_format = QComboBox()
+        self.rec_format.addItem("WAV (lossless, plays anywhere)", "wav")
+        self.rec_format.addItem("FLAC (lossless, about half the size)", "flac")
+        self.rec_format.setCurrentIndex(1 if settings["micrec_format"] == "flac" else 0)
+        self.rec_format.currentIndexChanged.connect(lambda i: settings.set("micrec_format", self.rec_format.itemData(i)))
+        frow.addWidget(self.rec_format, 1)
+        rcl.addLayout(frow)
+        right.addWidget(rc)
+        right.addStretch(1)
+
+        self._tick = QTimer(self, interval=33, timeout=self._update)
+        self._fill_devices()
+        self._mode_text()
+        self._idle_text()
+
+    def _num(self, name: str):
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        v = QLabel("–")
+        v.setFont(look.tabular("Strong"))
+        lay.addWidget(v)
+        lay.addWidget(theme.label(name, "Caption", "dim"))
+        return w, v
+
+    # ---------------------------------------------------------------- devices
+    def _fill_devices(self):
+        self.devices = audio.devices(False)
+        want = self.s["mictest_device"]
+        self.device.blockSignals(True)
+        self.device.clear()
+        for d in self.devices:
+            self.device.addItem(theme.icon("mic"), d.name + ("  (Windows' default)" if d.default else ""), d.id)
+        idx = next((i for i, d in enumerate(self.devices) if d.id == want), 0)
+        if self.devices:
+            self.device.setCurrentIndex(idx)
+        self.device.blockSignals(False)
+        if not self.devices:
+            self.device.addItem("No microphone was found")
+            self.device.setEnabled(False)
+            self._set_error("No microphone was found. Plug one in, then press the refresh button.")
+        else:
+            self.device.setEnabled(True)
+        self._describe()
+        if self.isVisible():
+            self._open()
+
+    def _current(self) -> audio.Device | None:
+        i = self.device.currentIndex()
+        return self.devices[i] if 0 <= i < len(self.devices) else None
+
+    def _describe(self):
+        d = self._current()
+        if d is None:
+            self.format.setText("")
+            return
+        own = d.format_text
+        self.format.setText(f"Its own format: {own}  ·  Windows shares it as {d.mix_rate / 1000:g} kHz, "
+                            f"{'stereo' if d.mix_channels == 2 else 'mono' if d.mix_channels == 1 else str(d.mix_channels) + ' channels'}")
+        raw_ok = d.raw_supported
+        self.mode.setToolTip("" if raw_ok else "This microphone has no raw stream; Raw will be the same as Shared.")
+
+    def _device_changed(self, i: int):
+        d = self._current()
+        if d:
+            self.s.set("mictest_device", d.id)
+        self._describe()
+        if self.state in ("quiet", "talk"):
+            self.cancel_test()
+        if self.rec:
+            self.stop_record()
+        self._reopen()
+
+    def _mode_changed(self, i: int):
+        self.s.set("mictest_mode", i)
+        self._mode_text()
+        if self.state in ("quiet", "talk"):
+            self.cancel_test()
+        if self.rec:
+            self.stop_record()
+        self._reopen()
+
+    def _mode_text(self):
+        self.mode_text.setText(MODES[self.mode.current][1])
+
+    def _set_error(self, text: str):
+        self.error.setText(text)
+        self.error.setVisible(bool(text))
+
+    # ---------------------------------------------------------------- the capture, only while needed
+    def _open(self):
+        if self.cap is not None:
+            return
+        d = self._current()
+        if d is None:
+            return
+        mode = [audio.SHARED, audio.RAW, audio.EXCLUSIVE][self.mode.current]
+        try:
+            self.cap = audio.Capture(d.id, loopback=False, mode=mode)
+            self._set_error("")
+            got = self.cap.format_text
+            how = {audio.SHARED: "shared", audio.RAW: "raw", audio.EXCLUSIVE: "exclusive"}.get(self.cap.mode, "")
+            if mode == audio.RAW and not self.cap.raw_accepted:
+                how = "shared (no raw stream)"
+            self.live_state.setText(f"{got} · {how}")
+            self.badge.setText("Listening")
+            self.badge.set_role("good")
+            self.badge.show()
+        except audio.CaptureError as e:
+            self.cap = None
+            msg = str(e)
+            if mode == audio.EXCLUSIVE and "Another program" in msg:
+                msg += ". Instant replay, a call or another app may be using it; Shared and Raw still work."
+            self._set_error(msg)
+            self.live_state.setText("")
+            self.badge.setText("Can't listen")
+            self.badge.set_role("bad")
+            self.badge.show()
+        self.meter.clear()
+        self._tick.start()
+
+    def _close(self):
+        self._tick.stop()
+        if self.cap is not None:
+            self.cap.close()
+            self.cap = None
+        self.meter.clear()
+        self.badge.hide()
+
+    def _reopen(self):
+        busy = self.state in ("quiet", "talk") or self.rec is not None
+        if busy:
+            return
+        self._close()
+        if self.isVisible():
+            self._open()
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        self._open()
+
+    def hideEvent(self, e):
+        super().hideEvent(e)
+        if self.state not in ("quiet", "talk") and self.rec is None:
+            self._close()                      # nothing on screen, nothing running: no work at all
+
+    # ---------------------------------------------------------------- every frame
+    def _update(self):
+        cap = self.cap
+        if cap is None:
+            return
+        data, _ = cap.read()
+        if data:
+            if self.state in ("quiet", "talk"):
+                self.raw += data
+            if self.rec is not None:
+                self.rec.write(data)
+        m = cap.meter()
+        if self.isVisible():
+            ch = cap.channels
+            peak = m.peak if ch > 1 else (m.peak[0], m.peak[0])
+            rms = m.rms if ch > 1 else (m.rms[0], m.rms[0])
+            self.meter.channels = 2 if ch > 1 else 1
+            self.meter.set_levels(peak, rms, m.clips[0] + m.clips[1] > 0)
+            self.n_peak[1].setText(f"{db(max(peak))} dB")
+            self.n_rms[1].setText(f"{db(max(rms))} dB")
+            self.n_lufs[1].setText(f"{db(m.momentary)} LUFS" if m.momentary > -150 else "–")
+            spec = cap.spectrum(160, 20.0, 20000.0, 4096)
+            if spec:
+                self.live_spec.set_curves([(spec, "accent")], min(20000.0, cap.rate / 2))
+        # the test's steps
+        if self.state in ("quiet", "talk"):
+            t = time.monotonic() - self._t0
+            if self.state == "quiet":
+                self.step_bar.setValue(int(min(1.0, t / QUIET) * 1000))
+                left = max(0, math.ceil(QUIET - t))
+                self.test_text.setText(f"Measuring the room… {left}")
+                if t >= QUIET:
+                    self.state = "talk"
+                    self.step.setText("Now talk as you normally do")
+                    self.test_text.setText("For example, count from one to twenty, or say what you'd say in a game.")
+            else:
+                tt = t - QUIET
+                self.step_bar.setValue(int(min(1.0, tt / TALK) * 1000))
+                if tt >= TALK:
+                    self._finish_test()
+        if self.rec is not None:
+            s = int(time.monotonic() - self.rec_started)
+            self.rec_time.setText(f"{s // 60}:{s % 60:02d}")
+        if self.take is not None and self.state == "result":
+            pos = audio.play_position()
+            if pos >= 0:
+                self.takeview.pos = pos
+                self.takeview.update()
+            elif self.takeview.pos is not None:
+                self.takeview.pos = None
+                self.takeview.update()
+                self.play_btn.setText("Play")
+                self.play_btn.setIcon(theme.icon("play"))
+        if not self.isVisible() and self.state not in ("quiet", "talk") and self.rec is None:
+            self._close()
+
+    # ---------------------------------------------------------------- the test
+    def _idle_text(self):
+        self.test_text.setText(f"About {int(QUIET + TALK)} seconds: first stay quiet so the room can be measured, then talk "
+                               "as you normally do. Nothing leaves your PC.")
+
+    def start_test(self):
+        audio.stop_playing()
+        if self.cap is None:
+            self._open()
+        if self.cap is None:
+            return
+        self.cap.read()
+        self.raw = bytearray()
+        self.take = None
+        self.result.hide()
+        for b in (self.play_btn, self.save_btn, self.copy_btn):
+            b.hide()
+        self.start_btn.hide()
+        self.cancel_btn.show()
+        self.state = "quiet"
+        self._t0 = time.monotonic()
+        self.step.setText("Stay quiet")
+        self.step.show()
+        self.step_bar.setValue(0)
+        self.step_bar.show()
+        self.device.setEnabled(False)
+        self.mode.setEnabled(False)
+
+    def cancel_test(self):
+        self.state = "idle"
+        self.raw = bytearray()
+        self._end_steps()
+        self._idle_text()
+        self.start_btn.setText("Start the test")
+
+    def _end_steps(self):
+        self.step.hide()
+        self.step_bar.hide()
+        self.cancel_btn.hide()
+        self.start_btn.show()
+        self.device.setEnabled(bool(self.devices))
+        self.mode.setEnabled(True)
+
+    def _finish_test(self):
+        cap = self.cap
+        data, _ = cap.read()
+        self.raw += data
+        self.state = "result"
+        self._end_steps()
+        self.start_btn.setText("Test again")
+        fmt = (cap.rate, cap.channels, cap.bits, cap.is_float, cap.valid_bits)
+        own = (self._current().valid_bits or self._current().bits) if self._current() else 0
+        self._analyse(bytes(self.raw), fmt, own)
+
+    def test_file(self, path: str):
+        """For checking the page with a known take (tools/shot.py "mictake <wav>"): 3 s quiet, then talking."""
+        raw, rate, ch, bits, valid, flt = audio.read_wav(path)
+        self.raw = bytearray(raw)
+        self.state = "result"
+        self.start_btn.setText("Test again")
+        self._analyse(raw, (rate, ch, bits, flt, valid), valid)
+
+    def _analyse(self, raw: bytes, fmt, own_bits: int):
+        self.take_fmt = fmt
+        self.own_bits = own_bits
+        self.test_text.setText("Working it out…")
+
+        def work():
+            take = audio.Take(raw, fmt[0], fmt[1], fmt[2], fmt[3], fmt[4])
+            secs = take.seconds
+            quiet = (0.5, min(QUIET - 0.2, secs))
+            talk = (QUIET + 0.3, secs)
+            a = take.analyze(quiet, talk)
+            lo, hi = take.envelope(400)
+            sp_talk = take.spectrum(talk[0], talk[1], 160, 20, 20000)
+            sp_quiet = take.spectrum(quiet[0], quiet[1], 160, 20, 20000)
+            self._ready.emit(lambda: self._show_result(take, a, lo, hi, sp_talk, sp_quiet, quiet, talk))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _show_result(self, take, a, lo, hi, sp_talk, sp_quiet, quiet, talk):
+        self.take, self.analysis = take, a
+        fmt = self.take_fmt
+        if a.talk_share >= 0.08 and a.talk_level > -70 and a.noise > -150:
+            # the noise gate's level for recordings: above the room, well under the voice
+            gate = max(a.noise + 8, min(a.talk_level - 18, (a.noise + a.talk_level) / 2))
+            self.s.set("mic_gate_db", round(gate, 1))
+            self.s.set("mic_gate_tested", True)
+        head, role, tiles, advice = judge(a, fmt[1], fmt[3], self.own_bits)
+        glyph = {GOOD: "check", WARN: "warning", BAD: "error"}.get(role, "info")
+        self.verdict_icon.setPixmap(theme.icon(glyph, role if role in (GOOD, WARN, BAD) else "info").pixmap(22, 22))
+        self.verdict.setText(head)
+        self.advice.setText("\n".join(f"•  {x}" for x in advice))
+        for t in self.tiles:
+            t.setParent(None)
+        self.tiles = []
+        for i, (name, value, r, note) in enumerate(tiles):
+            t = Tile(name)
+            t.set(value, r, note)
+            self.tiles_grid.addWidget(t, i // 4, i % 4)
+            self.tiles.append(t)
+        self.takeview.set_take(lo, hi, take.seconds, quiet, talk)
+        self.take_spectrum.set_curves([(sp_talk, "accent"), (sp_quiet, "dim")], min(20000.0, fmt[0] / 2))
+        self.take_spectrum.marker = edge(a) if 0 < edge(a) < 15000 else None
+        self.result.show()
+        for b in (self.play_btn, self.save_btn, self.copy_btn):
+            b.show()
+        mode_name = MODES[self.mode.current][0].lower()
+        d = self._current()
+        self.test_text.setText(f"{d.name if d else 'Microphone'} · {fmt_text(fmt)} · {mode_name}")
+        self.report = self._make_report(head, tiles, advice)
+
+    def _make_report(self, head, tiles, advice) -> str:
+        d = self._current()
+        a = self.analysis
+        lines = [f"Hindsight microphone test — {time.strftime('%d %B %Y %H:%M')}",
+                 f"Microphone: {d.name if d else '?'}", f"Format: {fmt_text(self.take_fmt)}, "
+                 f"{MODES[self.mode.current][0].lower()}", "", head, ""]
+        lines += [f"{n}: {v} — {note}" for n, v, _, note in tiles]
+        lines += ["", f"Loudness: {db(a.lufs)} LUFS · peak {db(a.peak)} dBFS · true peak {db(a.true_peak)} dBTP · "
+                      f"crest {a.crest:.1f} dB", ""]
+        lines += [f"- {x}" for x in advice]
+        return "\n".join(lines)
+
+    def _toggle_play(self):
+        if audio.play_position() >= 0:
+            audio.stop_playing()
+            self.play_btn.setText("Play")
+            self.play_btn.setIcon(theme.icon("play"))
+        else:
+            self._play_from(0.0)
+
+    def _play_from(self, t: float):
+        if self.take is not None and self.take.play(t):
+            self.play_btn.setText("Stop")
+            self.play_btn.setIcon(theme.icon("stop"))
+            if not self._tick.isActive():
+                self._tick.start()
+
+    def _folder(self):
+        f = self.s.output_folder() / "Microphone"
+        f.mkdir(parents=True, exist_ok=True)
+        return f
+
+    def _save_take(self):
+        if self.take is None:
+            return
+        rate, ch, bits, flt, valid = self.take_fmt
+        path = self._folder() / f"Mic test {time.strftime('%Y-%m-%d %H-%M-%S')}.wav"
+        w = audio.WavWriter(str(path), rate, ch, bits, valid, flt)
+        w.write(bytes(self.raw))
+        w.close()
+        self.library.scan()
+        self.notify(f"Saved: {path.name}", "good", "Show", lambda: subprocess.Popen(["explorer", "/select,", str(path)]))
+
+    def _copy_report(self):
+        QApplication.clipboard().setText(self.report)
+        self.notify("The report is copied.", "good")
+
+    # ---------------------------------------------------------------- recording
+    def toggle_record(self):
+        if self.rec is None:
+            self.start_record()
+        else:
+            self.stop_record()
+
+    def start_record(self):
+        if self.state in ("quiet", "talk"):
+            return
+        if self.cap is None:
+            self._open()
+        if self.cap is None:
+            return
+        cap = self.cap
+        self.cap.read()
+        self.rec_path = str(self._folder() / f"Voice {time.strftime('%Y-%m-%d %H-%M-%S')}.wav")
+        try:
+            self.rec = audio.WavWriter(self.rec_path, cap.rate, cap.channels, cap.bits, cap.valid_bits, cap.is_float)
+        except OSError as e:
+            self.notify(f"The recording can't be started: {e}", "bad")
+            return
+        self.rec_started = time.monotonic()
+        self.rec_btn.set_kind("stop")
+        self.rec_btn.setToolTip("Stop recording")
+        self.rec_info.setText(f"Recording · {cap.format_text} · {MODES[self.mode.current][0].lower()}")
+        self.device.setEnabled(False)
+        self.mode.setEnabled(False)
+        self.start_btn.setEnabled(False)
+
+    def stop_record(self):
+        if self.rec is None:
+            return
+        if self.cap is not None:
+            data, _ = self.cap.read()
+            self.rec.write(data)
+        self.rec.close()
+        self.rec = None
+        self.rec_btn.set_kind("record")
+        self.rec_btn.setToolTip("Start recording")
+        self.device.setEnabled(bool(self.devices))
+        self.mode.setEnabled(True)
+        self.start_btn.setEnabled(True)
+        path = self.rec_path
+        secs = time.monotonic() - self.rec_started
+        self.rec_time.setText("0:00")
+        self.rec_info.setText("Lossless, in the microphone's own format.")
+        if secs < 0.5:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            return
+        if self.rec_format.currentData() != "flac" or getattr(self, "_quitting", False):
+            self._saved(path)
+            return
+        d = self._current()
+        own = (d.valid_bits or d.bits) if d else 0
+        self.rec_info.setText("Making the FLAC and checking it against the recording…")
+
+        def work():
+            try:
+                flac = audio.wav_to_flac(path, own)
+            except (OSError, ValueError):
+                flac = None
+            self._ready.emit(lambda: self._saved(flac or path, flac is None))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _saved(self, path: str, kept_wav: bool = False):
+        """A voice recording is done: say where it is (and why it stayed a WAV when FLAC was asked for)."""
+        if self.rec is None:
+            self.rec_info.setText("Lossless, in the microphone's own format.")
+        self.library.scan()
+        text = f"Voice saved: {os.path.basename(path)}"
+        if kept_wav:
+            text += ". FLAC couldn't hold this recording bit for bit, so it stayed a WAV."
+        self.notify(text, "good", "Show", lambda: subprocess.Popen(["explorer", "/select,", os.path.normpath(path)]))
+
+    def shutdown(self):
+        self._quitting = True                   # a recording still running is kept as WAV: no waiting at quit
+        if self.rec is not None:
+            self.stop_record()
+        audio.stop_playing()
+        self._close()
+

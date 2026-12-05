@@ -1,0 +1,25 @@
+Share of each icon with a contrast of at least 3:1 against the taskbar, at 48 px (Microsoft: at least half)
+  Ring         bare-dark on dark 100%   bare-light on light  98%   icon on light  33%   icon-light on light  72%   icon on dark  72%
+  Screen       bare-dark on dark  99%   bare-light on light  98%   icon on light  36%   icon-light on light  76%   icon on dark  72%
+  Rewind       bare-dark on dark  98%   bare-light on light  94%   icon on light  78%   icon-light on light  60%   icon on dark  29%
+  Again        bare-dark on dark  98%   bare-light on light  97%   icon on light  64%   icon-light on light  73%   icon on dark  40%
+  Trim         bare-dark on dark 100%   bare-light on light  97%   icon on light  67%   icon-light on light  66%   icon on dark  39%
+  Film         bare-dark on dark 100%   bare-light on light 100%   icon on light  42%   icon-light on light  17%   icon on dark  86%
+  Marker       bare-dark on dark  98%   bare-light on light  95%   icon on light  71%   icon-light on light  50%   icon on dark  43%
+  Voice        bare-dark on dark  97%   bare-light on light  95%   icon on light  67%   icon-light on light  60%   icon on dark  39%
+  Stack        bare-dark on dark 100%   bare-light on light  98%   icon on light  55%   icon-light on light  38%   icon on dark  62%
+Margin around the bare glyph at 256 px: left, top, right, bottom (at least 4), and how far its middle is from the icon's
+  Ring         (8, 8, 8, 7)   middle off by +0.0, +0.5
+  Screen       (7, 23, 7, 21)   middle off by +0.0, +1.0
+  Rewind       (12, 79, 7, 78)   middle off by +2.5, +0.5
+  Again        (27, 15, 27, 17)   middle off by +0.0, -1.0
+  Trim         (7, 46, 7, 44)   middle off by +0.0, +1.0
+  Film         (32, 8, 32, 6)   middle off by +0.0, +1.0
+  Marker       (7, 13, 7, 13)   middle off by +0.0, +0.0
+  Voice        (38, 8, 38, 8)   middle off by +0.0, +0.0
+  Stack        (7, 27, 7, 25)   middle off by +0.0, +1.0
+How different any two icons are at 16 px in shades of grey (mean of 255, the closest pair)
+   34.1  Rewind / Trim
+   35.7  Marker / Voice
+   37.4  Film / Voice
+9 icons x 4 variants x 15 sizes; 0 problems
