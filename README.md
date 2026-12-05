@@ -12,6 +12,23 @@ window recording, a clip editor, and a microphone test that measures your sound 
 installing a new version over an old one keeps your clips and settings. It isn't signed with a certificate, so Windows
 may say it doesn't recognise the publisher: choose *More info*, then *Run anyway*.
 
+<p align="center">
+  <img src="docs/screenshots/capture.png" width="880" alt="Hindsight's Capture page: instant replay is on and keeps the last 2 minutes; a large preview shows a racing game; the latest clips are listed beside it">
+</p>
+
+<table>
+  <tr>
+    <td width="50%" valign="top"><img src="docs/screenshots/editor.png" alt="The clip editor: a racing game clip with a part left out of the middle, and its sound tracks (PC sound, the game, Discord, the microphone) under the timeline"><br><b>The clip editor.</b> A part left out of the middle, and each sound on a track of its own.</td>
+    <td width="50%" valign="top"><img src="docs/screenshots/clips.png" alt="The Clips page: eight clips, recordings and a screenshot of a racing game, with their lengths, ages and sizes"><br><b>Clips.</b> Everything saved, newest first: clips, recordings, screenshots and sound.</td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top"><img src="docs/screenshots/sound.png" alt="The Capture page's sound settings: PC sound with Discord and Spotify each at its own volume, and the microphone"><br><b>Sound.</b> Each program on a track of its own, at its own volume in recordings.</td>
+    <td width="50%" valign="top"><img src="docs/screenshots/microphone.png" alt="The microphone test's result: it works, with a 50 Hz hum to fix; talking level, background, range and the other measurements"><br><b>Microphone test.</b> What's right and what to change, in plain words.</td>
+  </tr>
+</table>
+
+The game in these pictures, Starfall Circuit, was made up for them.
+
 ## What it does
 
 - **Instant replay.** Keeps the last 15 seconds to 20 minutes on the disk while you play (or a length of your own, from
