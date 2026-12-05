@@ -1,7 +1,16 @@
+<p align="center">
+  <img src="brand/icons/02-screen/icon.png" width="128" alt="Hindsight icon">
+</p>
+
 # Hindsight
 
 A light recorder and clipper for Windows, in the EG family's look: instant replay you can save with one key, screen and
 window recording, a clip editor, and a microphone test that measures your sound without changing a single sample.
+
+**[Download Hindsight for Windows](https://github.com/Emmanuel-grams/hindsight/releases/latest)**: Windows 10 (version
+2004 or later) or Windows 11, 64-bit. The installer puts it in for you alone and doesn't ask for administrator rights;
+installing a new version over an old one keeps your clips and settings. It isn't signed with a certificate, so Windows
+may say it doesn't recognise the publisher: choose *More info*, then *Run anyway*.
 
 ## What it does
 
@@ -199,9 +208,17 @@ that into `releases\Hindsight-Setup-1.0.0.exe` with Inno Setup 7 (`-Build` runs 
 needs no administrator rights (it installs for you alone unless you choose everyone), can start Hindsight when you
 sign in, and leaves your clips, recordings and settings in place when it is uninstalled.
 
-Looking for a newer version is built in but switched off: `URL` in `egrec\updates.py` is empty until there's a place
-the releases are published (a GitHub releases address works as it is). With an address, Settings › About gets a switch
-to look once a day, and a button to look now; it asks only for the newest version's number.
+Looking for a newer version: Settings › About › Look for updates (off at first) asks GitHub once a day for the newest
+release's number, and *Look now* asks at once; nothing else leaves the PC. The version is `VERSION` in
+`egrec\updates.py`; `installer\make_installer.ps1` takes it from there. A release is tagged `v<version>`, with
+`Hindsight-Setup-<version>.exe` attached.
+
+## When something goes wrong
+
+Hindsight writes what went wrong in a log on your PC (`%LOCALAPPDATA%\Hindsight\logs\hindsight.log`; Settings ›
+About › *Open the log folder*): its own faults, FFmpeg's last words when it stops, and the warnings it showed. Nothing
+is sent anywhere. To report a problem, [open an issue](https://github.com/Emmanuel-grams/hindsight/issues) and attach
+the log if you're happy to share it: it holds file paths, which can include your Windows user name.
 
 ## Checks
 

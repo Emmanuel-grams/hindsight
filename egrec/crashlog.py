@@ -68,7 +68,7 @@ def setup(version: str):
     try:
         if p.exists() and p.stat().st_size > MAX_BYTES:
             os.replace(p, p.with_name("hindsight.1.log"))
-        _file = open(p, "a", encoding="utf-8", errors="replace")
+        _file = open(p, "a", encoding="utf-8-sig", errors="replace")   # a BOM in a new log: Notepad and PowerShell read it right
     except OSError:
         return
     how = "installed" if getattr(sys, "frozen", False) else "from source"

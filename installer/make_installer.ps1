@@ -18,9 +18,9 @@ $iscc = @("$env:LOCALAPPDATA\Programs\Inno Setup 7\ISCC.exe", "$env:ProgramFiles
     Where-Object { Test-Path $_ } | Select-Object -First 1
 if (-not $iscc) { throw "Inno Setup isn't installed (https://jrsoftware.org/isdl.php)." }
 
-# the version the app shows in Settings > About, as three numbers
-$line = Select-String -Path "$root\egrec\settings_page.py" -Pattern '^VERSION = "([0-9.]+)"' | Select-Object -First 1
-if (-not $line) { throw "VERSION not found in egrec\settings_page.py" }
+# the version the app shows in Settings > About and checks updates against (egrec\updates.py), as three numbers
+$line = Select-String -Path "$root\egrec\updates.py" -Pattern '^VERSION = "([0-9.]+)"' | Select-Object -First 1
+if (-not $line) { throw "VERSION not found in egrec\updates.py" }
 $parts = @($line.Matches[0].Groups[1].Value.Split(".")) + @("0", "0", "0")
 $version = ($parts[0..2]) -join "."
 
