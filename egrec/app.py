@@ -113,6 +113,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if _already_running():
         return 0
+    from . import crashlog, updates
+    crashlog.setup(updates.VERSION)
     server = QLocalServer()
     QLocalServer.removeServer(INSTANCE)
     server.listen(INSTANCE)
@@ -135,6 +137,12 @@ def main(argv: list[str] | None = None) -> int:
     from .mainwindow import MainWindow
     engine = Engine(settings)
     library = Library(settings)
+    # into the log: the warnings and errors Hindsight shows, and a note the first time Hindsight itself goes wrong
+    engine.notice.connect(lambda text, kind, _path: crashlog.write(f"{kind}: {text}") if kind in ("warn", "bad")
+                          else None)
+    crashlog.on_fault = lambda: engine.notice.emit(
+        "Something went wrong inside Hindsight. What happened is in its log (Settings › About › Open the log folder).",
+        "bad", "")
     tray = Tray(app, engine, settings) if QSystemTrayIcon.isSystemTrayAvailable() else None
     win = MainWindow(settings, engine, library, tray)
     if tray:
@@ -155,6 +163,7 @@ def main(argv: list[str] | None = None) -> int:
     app.aboutToQuit.connect(win.shutdown)
     app.aboutToQuit.connect(engine.shutdown)
     app.aboutToQuit.connect(settings.save)
+    app.aboutToQuit.connect(crashlog.closed)
 
     if "--page" in argv and argv.index("--page") + 1 < len(argv):
         QTimer.singleShot(0, lambda: win.go_to(argv[argv.index("--page") + 1]))

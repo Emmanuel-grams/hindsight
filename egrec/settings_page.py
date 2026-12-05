@@ -8,8 +8,8 @@ import shutil
 import sys
 import winreg
 
-from PySide6.QtCore import QEasingCurve, QPropertyAnimation, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QKeySequence, QPainter, QPen, QShortcut
+from PySide6.QtCore import QEasingCurve, QPropertyAnimation, QRectF, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QColor, QDesktopServices, QKeySequence, QPainter, QPen, QShortcut
 from PySide6.QtWidgets import (QAbstractButton, QCheckBox, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
                                QScrollArea, QSpinBox, QVBoxLayout, QWidget)
 
@@ -80,10 +80,10 @@ SEARCH_WORDS = {"video": "fps frames resolution bitrate codec encoder nvenc amf 
                 "replay": "buffer clip length minutes seconds drive disk restart start over ask per game profile profiles each game", "keys": "hotkeys shortcuts keybinds bindings "
                 "bind rebind controller gamepad xbox", "files": "folder storage disk drive space location save path",
                 "startup": "start windows tray notifications chime boot", "appearance": "theme dark light colour color accent",
-                "about": "version update"}
+                "about": "version update log crash problem report bug github"}
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 APP_NAME = paths.APP_NAME
-VERSION = "1.0"
+from .updates import VERSION  # noqa: E402 (one version for About, the update check and the installer)
 
 
 # ---------------------------------------------------------------- start with Windows
@@ -1107,7 +1107,16 @@ class SettingsPage(QWidget):
         data = button("Open the settings folder", "ghost", "folder_open")
         data.clicked.connect(lambda: os.startfile(str(paths.data_dir())))
         self.about_row.add(data)
-        from . import updates
+        from . import crashlog, updates
+        self.problems_row = g.add(Row("When something goes wrong", "Hindsight writes what happened in a log on this "
+                                      "PC; nothing is sent. Attach it when you report a problem.", None, "help"))
+        logs = button("Open the log folder", "ghost", "folder_open")
+        logs.clicked.connect(lambda: os.startfile(str(crashlog.folder())))
+        self.problems_row.add(logs)
+        report = button("Report a problem", "ghost", "link")
+        report.setToolTip(updates.ISSUES)
+        report.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(updates.ISSUES)))
+        self.problems_row.add(report)
         if updates.URL:
             self.update_row = g.add(Row("Look for updates", "Once a day Hindsight asks whether there's a newer version. "
                                         "Only that question leaves your PC.",

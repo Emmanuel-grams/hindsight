@@ -29,7 +29,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
-from . import audio, camera, children, edits, encoders, mempieces, paths, personkey, sources
+from . import audio, camera, children, crashlog, edits, encoders, mempieces, paths, personkey, sources
 
 SEGMENT = 1.0                 # seconds in a piece
 # settings the running capture can't take: FFmpeg starts again with them (instant replay keeps what it holds when the new
@@ -2238,6 +2238,9 @@ class Engine(QObject):
         err = "\n".join(list(sess.stderr)[-6:]) or "FFmpeg stopped."
         quick = time.monotonic() - sess.started < 5
         was_recording = self.recording
+        crashlog.write(f"FFmpeg stopped after {time.monotonic() - sess.started:.0f} s "
+                       f"({'recording' if was_recording else 'instant replay'}, {sess.source_name}, {sess.encoder}):\n"
+                       + "\n".join("    " + line for line in err.splitlines()))
         self.session = None
         self.hub.capturing = False
         self._poll.stop()

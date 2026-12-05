@@ -8,7 +8,10 @@ import threading
 import time
 import urllib.request
 
-URL = ""                    # e.g. a GitHub releases API address: https://api.github.com/repos/<owner>/<repo>/releases/latest
+REPO = "Emmanuel-grams/hindsight"
+PAGE = f"https://github.com/{REPO}"
+ISSUES = f"{PAGE}/issues"
+URL = f"https://api.github.com/repos/{REPO}/releases/latest"     # its answer: the newest release's tag and page
 VERSION = "1.0.0"
 
 
