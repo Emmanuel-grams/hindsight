@@ -187,6 +187,7 @@ DEFAULTS = {
     "captions_burn": False,         # captions drawn on the picture, not a track viewers can turn off
     "editor_music_dir": "",         # where music under a clip was last chosen from
     "editor_lut_dir": "",           # where a colour look (.cube) was last chosen from
+    "editor_save_dir": "",          # where the editor's Save as last saved to
     "editor_snap": True,            # the timeline's drags snap to cuts, the playhead, In, Out and markers
     "editor_split": [],             # the editor's picture and timeline: their heights, as last dragged
     "editor_keys": 1,               # 1: the editor has Premiere Pro's keys (older settings are brought up to them)

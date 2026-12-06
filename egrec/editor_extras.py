@@ -13,7 +13,7 @@ from pathlib import Path
 from PySide6.QtCore import QPoint, QStandardPaths, Qt
 from PySide6.QtGui import QActionGroup, QPixmap
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout,
-                               QLineEdit, QMenu, QPlainTextEdit, QProgressBar, QSlider, QToolButton,
+                               QLineEdit, QMenu, QPlainTextEdit, QProgressBar, QSlider, QSpinBox, QToolButton,
                                QVBoxLayout, QWidget)
 
 from . import captions as speech
@@ -22,7 +22,8 @@ from . import eg_theme as theme
 from . import library as lib
 from . import timeline as tl
 from .editor_tools import Fold, OffsetDialog, labelled
-from .widgets import Combo, Segmented, ToggleSwitch, WrapCheck, ask, button
+from .settings import DEFAULTS
+from .widgets import Combo, ResetButton, Segmented, ToggleSwitch, WrapCheck, ask, button
 from .i18n import tr, trn
 
 ZOOMS = [(1.0, tr("No zoom")), (1.25, "1.25×"), (1.5, "1.5×"), (2.0, "2×"), (3.0, "3×")]
@@ -42,7 +43,11 @@ SOUND_FILES = tr("Sound (*.mp3 *.m4a *.aac *.wav *.flac *.ogg *.opus);;All files
 # the editor's label column: wide enough for its words in the language in use
 LABEL_W = {"de": 84, "fr": 80, "es": 78, "pt-BR": 78}.get(i18n.code, 64)
 # and the side panel, a little wider for longer words
-INSPECTOR_W = {"de": 336, "fr": 336, "es": 328, "pt-BR": 328}.get(i18n.code, 312)
+INSPECTOR_W = {"de": 364, "fr": 364, "es": 356, "pt-BR": 356}.get(i18n.code, 340)
+# the ways to save, kept in Settings: Reset everything puts them back as Hindsight first has them
+RESET_KEYS = ("export_preset", "export_target", "export_mb", "gif_width", "gif_fps", "export_audio_format",
+              "export_shape", "export_fill", "export_speed", "export_short", "export_fps", "export_codec",
+              "export_loud", "export_fade", "export_fade_picture", "captions_burn")
 
 
 def _combo(items, name: str) -> QComboBox:
@@ -72,7 +77,22 @@ def _set(w, value):
         w.setChecked(bool(value))
     elif isinstance(w, QLineEdit):
         w.setText(str(value))
+    elif isinstance(w, QSpinBox):
+        w.setValue(int(value))
     w.blockSignals(False)
+
+
+def _get(w):
+    """A control's value, in the terms _set takes."""
+    if isinstance(w, QComboBox):
+        return w.currentData()
+    if isinstance(w, (QSlider, QSpinBox)):
+        return w.value()
+    if isinstance(w, (QCheckBox, ToggleSwitch)):
+        return w.isChecked()
+    if isinstance(w, QLineEdit):
+        return w.text()
+    return None
 
 
 def _clock(t: float) -> str:
@@ -105,7 +125,7 @@ class EditorExtras:
         self.smooth = WrapCheck(tr("Smooth slow motion"))
         self.smooth.setToolTip(tr("Makes frames in between, so slow motion doesn't stutter. Saving takes much longer."))
         self.smooth.toggled.connect(lambda _: self._edit_changed())
-        self.smooth_row = labelled("", self.smooth, LABEL_W)
+        self.smooth_row = self._r_value(labelled("", self.smooth, LABEL_W), tr("Smooth slow motion"), self.smooth, False)
         il.addWidget(self.smooth_row)
         self.size_box = _combo(SIZES, tr("Picture size"))
         self.size_box.setToolTip(tr("Smaller pictures make smaller files; it's never made bigger than it is"))
@@ -117,9 +137,12 @@ class EditorExtras:
         self.codec_box.setToolTip(tr("HEVC and AV1 look as good in a smaller file; older phones and programs may not "
                                   "play them. Sites like YouTube take all three."))
         self.codec_box.activated.connect(lambda _: self._choice("export_codec", self.codec_box.currentData()))
-        self.size_row = labelled(tr("Size"), self.size_box, LABEL_W)
-        self.rate_row = labelled(tr("Frames"), self.rate_box, LABEL_W)
-        self.codec_row = labelled(tr("Format"), self.codec_box, LABEL_W)
+        self.size_row = self._r_setting(labelled(tr("Size"), self.size_box, LABEL_W), tr("Size"), "export_short",
+                                        self.size_box)
+        self.rate_row = self._r_setting(labelled(tr("Frames"), self.rate_box, LABEL_W), tr("Frames"), "export_fps",
+                                        self.rate_box)
+        self.codec_row = self._r_setting(labelled(tr("Format"), self.codec_box, LABEL_W), tr("Format"), "export_codec",
+                                         self.codec_box)
         for w in (self.size_row, self.rate_row, self.codec_row):
             il.addWidget(w)
         # zoom
@@ -131,8 +154,8 @@ class EditorExtras:
         self.zoom_box.currentIndexChanged.connect(lambda _: self._edit_changed())
         self.zoom_x.valueChanged.connect(lambda _: self._edit_changed())
         self.zoom_y.valueChanged.connect(lambda _: self._edit_changed())
-        self.zoom_x_row = labelled(tr("Across"), self.zoom_x, LABEL_W)
-        self.zoom_y_row = labelled(tr("Down"), self.zoom_y, LABEL_W)
+        self.zoom_x_row = self._r_value(labelled(tr("Across"), self.zoom_x, LABEL_W), tr("Across"), self.zoom_x, 50)
+        self.zoom_y_row = self._r_value(labelled(tr("Down"), self.zoom_y, LABEL_W), tr("Down"), self.zoom_y, 50)
         self.zoom_move = _combo(edits.ZOOM_MOVES, tr("How the zoom moves"))
         self.zoom_move.setToolTip(tr("Closer the whole time, slowly closer from the start to the end, or closer in a "
                                   "moment at a time you choose"))
@@ -150,10 +173,13 @@ class EditorExtras:
         ab.addWidget(self.zoom_at_text)
         ab.addWidget(self.zoom_at_btn)
         ab.addStretch(1)
-        self.zoom_move_row = labelled(tr("Moves"), self.zoom_move, LABEL_W)
-        self.zoom_at_row = labelled(tr("When"), at_box, LABEL_W)
-        for w in (labelled(tr("Zoom"), self.zoom_box, LABEL_W), self.zoom_x_row, self.zoom_y_row, self.zoom_move_row,
-                  self.zoom_at_row):
+        self.zoom_move_row = self._r_value(labelled(tr("Moves"), self.zoom_move, LABEL_W), tr("Moves"), self.zoom_move,
+                                           "")
+        self.zoom_at_row = self._resettable(labelled(tr("When"), at_box, LABEL_W), tr("When"),
+                                            lambda: self.zoom_at == 0.0,
+                                            lambda: (setattr(self, "zoom_at", 0.0), self._edit_changed()))
+        for w in (self._r_value(labelled(tr("Zoom"), self.zoom_box, LABEL_W), tr("Zoom"), self.zoom_box, 1.0),
+                  self.zoom_x_row, self.zoom_y_row, self.zoom_move_row, self.zoom_at_row):
             self.zoom_fold.lay.addWidget(w)
         il.addWidget(self.zoom_fold)
         # colour
@@ -170,23 +196,18 @@ class EditorExtras:
         self.lut_btn = button(tr("Choose a look…"), "ghost", "palette")
         self.lut_btn.setToolTip(tr("A colour look from a .cube file (a LUT), as colour graders and cameras make them"))
         self.lut_btn.clicked.connect(self._choose_lut)
-        self.lut_clear = theme.icon_button("close", tr("No look"), 12)
-        self.lut_clear.setFixedSize(24, 24)
-        self.lut_clear.clicked.connect(lambda: (setattr(self, "lut_path", ""), self._edit_changed()))
-        lut_row = QWidget()
-        lr = QHBoxLayout(lut_row)
-        lr.setContentsMargins(0, 0, 0, 0)
-        lr.setSpacing(4)
-        lr.addWidget(self.lut_btn, 1)
-        lr.addWidget(self.lut_clear)
         self.sharpen = WrapCheck(tr("Sharper"))
         self.sharpen.setToolTip(tr("Edges a little crisper: good for a picture made smaller"))
         self.sharpen.toggled.connect(lambda _: self._edit_changed())
         self.colour_reset = button(tr("As recorded"), "link")
         self.colour_reset.clicked.connect(self._colour_reset)
-        for w in (labelled(tr("Brightness"), self.bright, LABEL_W), labelled(tr("Contrast"), self.contrast, LABEL_W),
-                  labelled(tr("Colour"), self.sat, LABEL_W), labelled(tr("Look"), lut_row, LABEL_W),
-                  labelled("", self.sharpen, LABEL_W), self.colour_reset):
+        for w in (self._r_value(labelled(tr("Brightness"), self.bright, LABEL_W), tr("Brightness"), self.bright, 0),
+                  self._r_value(labelled(tr("Contrast"), self.contrast, LABEL_W), tr("Contrast"), self.contrast, 0),
+                  self._r_value(labelled(tr("Colour"), self.sat, LABEL_W), tr("Colour"), self.sat, 0),
+                  self._resettable(labelled(tr("Look"), self.lut_btn, LABEL_W), tr("Look"), lambda: not self.lut_path,
+                                   lambda: (setattr(self, "lut_path", ""), self._edit_changed())),
+                  self._r_value(labelled("", self.sharpen, LABEL_W), tr("Sharper"), self.sharpen, False),
+                  self.colour_reset):
             self.colour_fold.lay.addWidget(w)
         il.addWidget(self.colour_fold)
         # text
@@ -201,8 +222,9 @@ class EditorExtras:
         self.text_long = _combo(LENGTHS, tr("How long the words are shown"))
         self.text_where.currentIndexChanged.connect(lambda _: self._edit_changed())
         self.text_long.currentIndexChanged.connect(lambda _: self._edit_changed())
-        for w in (labelled(tr("Words"), self.text_edit, LABEL_W), labelled(tr("Where"), self.text_where, LABEL_W),
-                  labelled(tr("Shown"), self.text_long, LABEL_W)):
+        for w in (self._r_value(labelled(tr("Words"), self.text_edit, LABEL_W), tr("Words"), self.text_edit, ""),
+                  self._r_value(labelled(tr("Where"), self.text_where, LABEL_W), tr("Where"), self.text_where, "bottom"),
+                  self._r_value(labelled(tr("Shown"), self.text_long, LABEL_W), tr("Shown"), self.text_long, 3.0)):
             self.text_fold.lay.addWidget(w)
         il.addWidget(self.text_fold)
         self._text_shown = None
@@ -219,9 +241,18 @@ class EditorExtras:
         self.hide_style.currentIndexChanged.connect(self._hide_style)
         self.hide_remove = button(tr("Remove this box"), "link")
         self.hide_remove.clicked.connect(self._hide_remove)
-        self.hide_style_row = labelled(tr("Hidden"), self.hide_style, LABEL_W)
+        self.hide_style_row = self._resettable(labelled(tr("Hidden"), self.hide_style, LABEL_W), tr("Hidden"),
+                                               lambda: self._hide_style_now() in ("", edits.HIDE_STYLES[0][0]),
+                                               lambda: self.hide_style.setCurrentIndex(0))
         self.hide_fold.lay.addWidget(self.hide_note)
-        self.hide_fold.lay.addWidget(self.hide_add, 0, Qt.AlignmentFlag.AlignLeft)
+        add_row = QWidget()
+        ar = QHBoxLayout(add_row)
+        ar.setContentsMargins(0, 0, 0, 0)
+        ar.setSpacing(8)
+        ar.addWidget(self.hide_add)
+        ar.addStretch(1)
+        self.hide_fold.lay.addWidget(self._resettable(add_row, tr("Hide parts of the picture"),
+                                                      lambda: not self.hide_boxes, self._hide_none))
         self.hide_fold.lay.addWidget(self.hide_style_row)
         self.hide_fold.lay.addWidget(self.hide_remove, 0, Qt.AlignmentFlag.AlignLeft)
         il.addWidget(self.hide_fold)
@@ -232,15 +263,6 @@ class EditorExtras:
         self.logo_btn = button(tr("Choose a picture…"), "ghost", "image")
         self.logo_btn.setToolTip(tr("A logo or a watermark: PNG keeps its see-through parts"))
         self.logo_btn.clicked.connect(self._choose_logo)
-        self.logo_clear = theme.icon_button("close", tr("No picture"), 12)
-        self.logo_clear.setFixedSize(24, 24)
-        self.logo_clear.clicked.connect(lambda: (setattr(self, "logo_path", ""), self._edit_changed()))
-        logo_row = QWidget()
-        lr = QHBoxLayout(logo_row)
-        lr.setContentsMargins(0, 0, 0, 0)
-        lr.setSpacing(4)
-        lr.addWidget(self.logo_btn, 1)
-        lr.addWidget(self.logo_clear)
         self.logo_where = _combo(CORNERS, tr("Where the picture is"))
         self.logo_size = _slider(5, 40, 15, tr("How big the picture is"))
         self.logo_size.setToolTip(tr("Its width, as a share of the video's"))
@@ -248,9 +270,13 @@ class EditorExtras:
         self.logo_strength.setToolTip(tr("Fainter to the left, solid to the right"))
         for w in (self.logo_where, self.logo_size, self.logo_strength):
             (w.currentIndexChanged if isinstance(w, QComboBox) else w.valueChanged).connect(lambda _: self._edit_changed())
-        self.logo_rows = [labelled(tr("Where"), self.logo_where, LABEL_W), labelled(tr("Size"), self.logo_size, LABEL_W),
-                          labelled(tr("Solid"), self.logo_strength, LABEL_W)]
-        for w in (labelled(tr("Picture"), logo_row, LABEL_W), *self.logo_rows):
+        self.logo_rows = [self._r_value(labelled(tr("Where"), self.logo_where, LABEL_W), tr("Where"), self.logo_where, "br"),
+                          self._r_value(labelled(tr("Size"), self.logo_size, LABEL_W), tr("Size"), self.logo_size, 15),
+                          self._r_value(labelled(tr("Solid"), self.logo_strength, LABEL_W), tr("Solid"),
+                                        self.logo_strength, 90)]
+        for w in (self._resettable(labelled(tr("Picture"), self.logo_btn, LABEL_W), tr("A picture on top"),
+                                   lambda: not self.logo_path,
+                                   lambda: (setattr(self, "logo_path", ""), self._edit_changed())), *self.logo_rows):
             self.logo_fold.lay.addWidget(w)
         il.addWidget(self.logo_fold)
 
@@ -264,6 +290,8 @@ class EditorExtras:
         self.loud.toggled.connect(lambda on: self._choice("export_loud", bool(on)))
         row.addWidget(lab, 1)
         row.addWidget(self.loud)
+        row.addWidget(self._reset_btn(tr("As loud as videos online"), lambda: self._setting_default("export_loud"),
+                                      lambda: self._reset_setting("export_loud", self.loud)))
         il.addLayout(row)
         self.loud_note = theme.label("", "Caption", "dim")
         self.loud_note.setWordWrap(True)
@@ -271,10 +299,13 @@ class EditorExtras:
         self.fade_box = _combo(FADES, tr("Fade"))
         self.fade_box.setToolTip(tr("The sound fades in at the start and out at the end"))
         self.fade_box.activated.connect(lambda _: self._choice("export_fade", float(self.fade_box.currentData())))
-        il.addWidget(labelled(tr("Fade"), self.fade_box, LABEL_W))
+        il.addWidget(self._r_setting(labelled(tr("Fade"), self.fade_box, LABEL_W), tr("Fade"), "export_fade",
+                                     self.fade_box))
         self.fade_picture = WrapCheck(tr("The picture fades from and to black too"))
         self.fade_picture.toggled.connect(lambda on: self._choice("export_fade_picture", bool(on)))
-        self.fade_picture_row = labelled("", self.fade_picture, LABEL_W)
+        self.fade_picture_row = self._r_setting(labelled("", self.fade_picture, LABEL_W),
+                                                tr("The picture fades from and to black too"), "export_fade_picture",
+                                                self.fade_picture)
         il.addWidget(self.fade_picture_row)
 
     def _build_captions(self, il):
@@ -297,10 +328,16 @@ class EditorExtras:
         mk.addWidget(intro)
         self.caps_track = Combo()
         self.caps_track.setAccessibleName(tr("The track with the speech"))
-        self.caps_track_row = labelled(tr("From"), self.caps_track, LABEL_W)
+        self._caps_track_first = 0              # the track it starts on: the microphone's, if there's one
+        self.caps_track.currentIndexChanged.connect(lambda _: self._resets_ui())
+        self.caps_track_row = self._resettable(labelled(tr("From"), self.caps_track, LABEL_W), tr("From"),
+                                               lambda: self.caps_track.currentData() in (None, self._caps_track_first),
+                                               lambda: _set(self.caps_track, self._caps_track_first))
         mk.addWidget(self.caps_track_row)
         self.caps_lang = _combo(speech.LANGUAGES, tr("Language spoken"))
-        mk.addWidget(labelled(tr("Language"), self.caps_lang, LABEL_W))
+        self.caps_lang.currentIndexChanged.connect(lambda _: self._resets_ui())
+        mk.addWidget(self._r_value(labelled(tr("Language"), self.caps_lang, LABEL_W), tr("Language"), self.caps_lang,
+                                   speech.LANGUAGES[0][0]))
         self.caps_make = button(tr("Make captions"), None, "captions")
         self.caps_make.clicked.connect(self._make_captions)
         mk.addWidget(self.caps_make)
@@ -334,7 +371,12 @@ class EditorExtras:
                                   "On the picture: always seen, also where captions aren't shown (Discord, X)."))
         self.caps_mode.set_current(1 if self.s["captions_burn"] else 0, animate=False)
         self.caps_mode.changed.connect(lambda i: self._choice("captions_burn", i == 1))
-        hv.addWidget(self.caps_mode)
+        mrow = QHBoxLayout()
+        mrow.setSpacing(8)
+        mrow.addWidget(self.caps_mode, 1)
+        mrow.addWidget(self._reset_btn(tr("Where the captions go"), lambda: self._setting_default("captions_burn"),
+                                       lambda: self._reset_setting("captions_burn", self.caps_mode)))
+        hv.addLayout(mrow)
         brow = QHBoxLayout()
         brow.setSpacing(6)
         self.caps_edit = button(tr("Edit the words"), "ghost", "edit")
@@ -398,6 +440,7 @@ class EditorExtras:
         want = caps.get("track")
         if not isinstance(want, int) or not 0 <= want < len(titles):
             want = titles.index("Microphone") if "Microphone" in titles else 0
+        self._caps_track_first = titles.index("Microphone") if "Microphone" in titles else 0
         self.caps_track.setCurrentIndex(max(0, self.caps_track.findData(want)))
         self.caps_track.blockSignals(False)
         self.caps_track_row.setVisible(len(titles) > 1)
@@ -422,6 +465,207 @@ class EditorExtras:
             self._music_aid = self.view.add_audio(self.mixer.music.path)
         self._caps_preview()
         self._preview_picture()
+
+    # ================================================================ resetting
+    def _reset_btn(self, what: str, is_default, reset) -> ResetButton:
+        """The ↻ of one option: is_default() says whether it's as it starts, reset() puts it back, as a change made by
+        hand would (so everything that follows from it follows)."""
+        b = ResetButton(what)
+        b.clicked.connect(lambda: (reset(), self._resets_ui()))
+        self._resets.append((b, is_default))
+        return b
+
+    def _resettable(self, row: QWidget, what: str, is_default, reset) -> QWidget:
+        """A row of the panel with its ↻ at the end."""
+        row.layout().addWidget(self._reset_btn(what, is_default, reset))
+        return row
+
+    def _head(self, il, title: str, is_default, reset):
+        """A section's heading, for a section that's one choice, with its ↻."""
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        row.addWidget(theme.label(title, "Strong"), 1)
+        row.addWidget(self._reset_btn(title, is_default, reset))
+        il.addLayout(row)
+
+    @staticmethod
+    def _bare_row(w: QWidget) -> QWidget:
+        """A control alone in a row (to have its ↻ beside it)."""
+        box = QWidget()
+        row = QHBoxLayout(box)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(8)
+        row.addWidget(w, 1)
+        return box
+
+    def _reset_sound_choice(self):
+        """The sound saved back as it starts: every track, or what you hear while the tracks are changed."""
+        heard = not self.mixer.level_default() and self.sound.findData("heard") >= 0
+        _set(self.sound, "heard" if heard else "all")
+        self._auto_heard = heard
+        self._mix_changed()
+
+    def _setting_default(self, key: str) -> bool:
+        return self.s[key] == DEFAULTS[key]
+
+    def _reset_setting(self, key: str, w):
+        """A way of saving kept in Settings back as Hindsight first has it."""
+        v = DEFAULTS[key]
+        if isinstance(w, Segmented):
+            w.set_current(0)                    # each one's first choice is where it starts
+        else:
+            _set(w, v)
+        self._choice(key, v)
+
+    def _r_setting(self, row: QWidget, what: str, key: str, w) -> QWidget:
+        return self._resettable(row, what, lambda: self._setting_default(key), lambda: self._reset_setting(key, w))
+
+    def _r_value(self, row: QWidget, what: str, w, value) -> QWidget:
+        """A row of one clip's own change, back to value; the control's own signal does the rest."""
+        def reset():
+            if isinstance(w, QComboBox):
+                w.setCurrentIndex(max(0, w.findData(value)))
+            elif isinstance(w, (QSlider, QSpinBox)):
+                w.setValue(int(value))
+            elif isinstance(w, (QCheckBox, ToggleSwitch)):
+                w.setChecked(bool(value))
+            elif isinstance(w, QLineEdit):
+                w.setText(str(value))
+        return self._resettable(row, what, lambda: _get(w) == value, reset)
+
+    def _resets_ui(self):
+        """Each ↻ clickable while its option isn't as it starts; Reset everything while anything isn't."""
+        if not getattr(self, "_built", False):
+            return
+        for b, is_default in self._resets:
+            b.setEnabled(not is_default())
+        self.reset_all_btn.setEnabled(self.item is not None and not self._all_default())
+
+    def _all_default(self) -> bool:
+        return all(d() for _b, d in self._resets) and self.mixer.is_default() and not self.caption_lines
+
+    def _hide_style_now(self) -> str:
+        ov = getattr(self, "pic_overlay", None)
+        i = ov.current if ov is not None else -1
+        return self.hide_boxes[i][4] if 0 <= i < len(self.hide_boxes) else ""
+
+    def _hide_none(self):
+        self.hide_boxes.clear()
+        if getattr(self, "pic_overlay", None) is not None:
+            self.pic_overlay.current = -1
+        self._edit_changed()
+        self._crop_preview()
+
+    def _clip_controls(self) -> list:
+        """The controls of the clip's own changes (those not kept in Settings), for Reset everything and its Undo."""
+        return [self.zoom_box, self.zoom_x, self.zoom_y, self.zoom_move, self.bright, self.contrast, self.sat,
+                self.sharpen, self.text_edit, self.text_where, self.text_long, self.smooth, self.logo_where,
+                self.logo_size, self.logo_strength, self.caps_track, self.caps_lang, self.crop_pos, self.follow_box]
+
+    def _snapshot(self) -> dict:
+        m = self.mixer
+        mr = m.music_row
+        return {
+            "path": self.item.path if self.item else "",
+            "settings": {k: self.s[k] for k in RESET_KEYS},
+            "timeline": self.tv.state(),
+            "tracks": {r.index: (r.volume.value(), r.mute.isChecked(), r.solo.isChecked()) for r in m.rows},
+            "music": (m.music, mr.volume.value(), mr.mute.isChecked()) if m.music is not None and mr is not None else None,
+            "controls": [(w, _get(w)) for w in self._clip_controls()],
+            "lut": self.lut_path, "logo": self.logo_path, "zoom_at": self.zoom_at,
+            "hide": [list(b) for b in self.hide_boxes],
+            "captions": ([list(x) for x in self.caption_lines], self.caption_lang),
+            "sound": (self.sound.currentData(), self._auto_heard),
+        }
+
+    def reset_everything(self):
+        """Everything back to how it starts: the whole clip in one piece with no In or Out, every track as recorded,
+        no music or captions, no picture changes, and the ways to save as Hindsight first has them. The message has
+        Undo, which brings it all back."""
+        if self.item is None or self._all_default():
+            return
+        snap = self._snapshot()
+        before = self.tv.state()
+        if self._moving():
+            self.seq.reset(self.seq.duration)
+            self.tv.sel.clear()
+        for r in self.mixer.rows:
+            r.reset()
+        if self.mixer.music is not None:
+            self._remove_music()
+        self.mixer._changed()
+        if self.tv.commit(before, tr("Reset everything")):
+            self.tv.fit()
+        else:
+            self._timeline_edited()
+        if self.caption_lines:
+            self.caption_lines, self.caption_lang = [], ""
+            self._store_captions()
+        for k in RESET_KEYS:
+            self.s.set(k, DEFAULTS[k])
+        self._load_choices()
+        self._extras_load(self.item)            # the clip's own changes as when it's opened
+        for w, v in ((self.crop_pos, 50), (self.follow_box, False)):
+            _set(w, v)
+        self._follow_say("")
+        self._auto_heard = False
+        _set(self.sound, "all")
+        self._pick("copy")
+        self._edit_changed()
+        self._crop_preview()
+        self._resets_ui()
+        self.notify(tr("Everything is back as it started."), "info", tr("Undo"), lambda: self._restore(snap))
+
+    def _restore(self, snap: dict):
+        """Undo for Reset everything (the same clip still open)."""
+        if self.item is None or self.item.path != snap["path"]:
+            return
+        for k, v in snap["settings"].items():
+            self.s.set(k, v)
+        self._load_choices()
+        _set(self.loud, self.s["export_loud"])
+        _set(self.fade_box, float(self.s["export_fade"] or 0.0))
+        _set(self.fade_picture, self.s["export_fade_picture"])
+        _set(self.size_box, int(self.s["export_short"] or 0))
+        _set(self.rate_box, int(self.s["export_fps"] or 0))
+        _set(self.codec_box, self.s["export_codec"] or "h264")
+        self.caps_mode.set_current(1 if self.s["captions_burn"] else 0, animate=False)
+        for w, v in snap["controls"]:
+            _set(w, v)
+        self.lut_path, self.logo_path, self.zoom_at = snap["lut"], snap["logo"], snap["zoom_at"]
+        self.hide_boxes[:] = [list(b) for b in snap["hide"]]
+        lines, lang = snap["captions"]
+        if lines:
+            self.caption_lines, self.caption_lang = [list(x) for x in lines], lang
+            self._store_captions()
+        before = self.tv.state()
+        self.tv.restore(snap["timeline"])
+        for r in self.mixer.rows:
+            vol, mute, solo = snap["tracks"].get(r.index, (r.default_vol, not r.default_on, False))
+            r.volume.setValue(vol)
+            r.mute.setChecked(mute)
+            r.solo.setChecked(solo)
+        if snap["music"] is not None:
+            music, vol, mute = snap["music"]
+            self._use_music(music.path, music)
+            if self.mixer.music_row is not None:
+                self.mixer.music_row.volume.setValue(vol)
+                self.mixer.music_row.mute.setChecked(mute)
+        self.mixer._changed()
+        if self.tv.commit(before, tr("Undo: reset everything")):
+            self.tv.fit()
+        else:
+            self._timeline_edited()
+        sound, auto = snap["sound"]
+        _set(self.sound, sound)
+        self._auto_heard = auto
+        self._pick(snap["settings"]["export_preset"])
+        if self.follow_box.isChecked() and self._follow_for != self.item.path:
+            self._follow_find(self.item)        # found again, if it was forgotten in between
+        self._edit_changed()
+        self._crop_preview()
+        self._resets_ui()
+        self.notify(tr("Everything is back as it was."), "good")
 
     # ================================================================ state
     def _edit(self) -> edits.Edit:
@@ -492,9 +736,7 @@ class EditorExtras:
         has_logo = bool(self.logo_path)
         for w in self.logo_rows:
             w.setVisible(has_logo)
-        self.logo_clear.setVisible(has_logo)
         self.logo_btn.setText(Path(self.logo_path).name if has_logo else tr("Choose a picture…"))
-        self.lut_clear.setVisible(bool(self.lut_path))
         self.lut_btn.setText(Path(self.lut_path).stem if self.lut_path else tr("Choose a look…"))
         self.colour_reset.setVisible(bool(self.bright.value() or self.contrast.value() or self.sat.value() or
                                           self.lut_path or self.sharpen.isChecked()))
@@ -656,6 +898,13 @@ class EditorExtras:
         m.exec(where)
 
     # ================================================================ the tracks' menus
+    def _track_reset(self, row):
+        """A track back as it was recorded: its volume, mute, solo and changes."""
+        before = self.tv.state()
+        row.reset()
+        self.mixer._changed()
+        self.tv.commit(before, tr("Back as recorded"))
+
     def _track_change(self, row, fx, what: str):
         """A change in a track, which Undo can take back."""
         before = self.tv.state()
@@ -712,9 +961,10 @@ class EditorExtras:
             if off else ""))
         mv.triggered.connect(lambda: self._offset(row))
         m.addSeparator()
-        back = m.addAction(theme.icon("undo"), tr("Back as recorded"))
-        back.setEnabled(not row.fx.is_default())
-        back.triggered.connect(lambda: self._track_change(row, edits.TrackFx(), tr("Back as recorded")))
+        back = m.addAction(theme.icon("refresh"), tr("Back as recorded"))
+        back.setToolTip(tr("Its volume, mute and every change in it, as it was recorded"))
+        back.setEnabled(not row.is_default())
+        back.triggered.connect(lambda: self._track_reset(row))
         m.exec(row.more.mapToGlobal(QPoint(0, row.more.height())))
 
     def _clean(self, row, key: str, on: bool):
@@ -745,8 +995,15 @@ class EditorExtras:
             return
         path = os.path.normpath(path)
         self.s.set("editor_music_dir", str(Path(path).parent))
+        self._use_music(path)
+
+    def _use_music(self, path: str, was: edits.Music | None = None):
+        """A song under the clip (was: as it was before, where it starts and fades, for Undo)."""
         old, self._music_aid = self._music_aid, None
         self.mixer.set_music(path, emit=False)
+        if was is not None and self.mixer.music is not None:
+            self.mixer.music = _replace(self.mixer.music, start=was.start, fade=was.fade)
+            self.mixer._music_shift()
         if self.view is not None:
             self._music_aid = self.view.add_audio(path)
         self.mixer._changed()

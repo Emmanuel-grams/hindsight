@@ -231,8 +231,9 @@ In the editor: `Space` plays, `J` `K` `L` play backward, stop and forward (again
 (with `Shift` five frames, with `Ctrl` five seconds), `Up` and `Down` go to the cuts, `Home` and `End`, `I` and `O` set
 the part, `[` and `]` go to its ends, `X` marks the piece at the playhead, `Ctrl+K` cuts there, `Shift+Del` deletes the
 pieces selected, `Q` and `W` trim to the playhead, `M` adds a marker, `S` turns snapping on or off, `V` `N` `Y` `C` `H`
-`Z` choose a tool, `Ctrl+Z` undoes, `Ctrl+S` saves the part, `F` (or a double click on the picture) shows it full
-screen, pixel for pixel, and `Esc` goes back (then to the clips). On the Clips page: `Del`
+`Z` choose a tool, `Ctrl+Z` undoes, `Ctrl+S` saves over the clip (the old one goes to the Recycle Bin), `Ctrl+Shift+S`
+saves as a new file where you choose, `F` (or a double click on the picture) shows it full screen, pixel for pixel, and
+`Esc` goes back (then to the clips). On the Clips page: `Del`
 deletes, `F2` renames, `Ctrl+C` copies the file, `Ctrl+F` searches.
 
 From a Stream Deck button, a shortcut or a script, `Hindsight.exe` does what a key would, in the copy that's running:

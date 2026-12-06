@@ -96,6 +96,7 @@ class Job:
     hdr: bool = False                   # the source is HDR: saved in SDR (everything but "Same quality")
     audio_format: str = "mp3"           # Sound only: AUDIO_FORMATS
     edit: edits.Edit = field(default_factory=edits.Edit)    # parts left out, sound and picture changes
+    dest: str = ""                      # the file to make (Save as, or Save over the clip); "" beside the source
 
     @property
     def tgt(self) -> Target:
@@ -140,6 +141,8 @@ def _speed_text(speed: float) -> str:
 
 
 def out_path(job: Job) -> Path:
+    if job.dest:
+        return Path(job.dest)
     src = Path(job.source)
     if job.preset == "copy":
         tags = ["cut"]
@@ -184,6 +187,10 @@ def sound_paths(job: Job) -> list[tuple[Path, int | None, str]]:
         kind, parts = "one", [(0, 1.0)]
     out, taken = [], []
     pick = [(i, titles[i] if i < len(titles) else "sound") for i, _ in parts] if kind in ("all", "one") else [(None, "sound")]
+    if job.dest and len(pick) == 1:                 # the file chosen
+        return [(Path(job.dest).with_suffix(ext), pick[0][0], pick[0][1])]
+    if job.dest:                                    # a file for each track, named after the one chosen
+        src = Path(job.dest)
     for i, title in pick:
         p = _free(src, safe_tag(title if len(titles) > 1 or i is None else "sound") + speed, ext, taken)
         taken.append(p)
@@ -662,6 +669,8 @@ class Exporter(QObject):
         self.cancelled = False
         self.busy = False
         self.saved: list[str] = []          # what the last save made (Sound only can make a file for each track)
+        self.made_parts = None              # where in the source its parts really start (Same quality: a key
+                                            # picture; None: the one before the part's start, ffmpeg's choice)
         self._temps: list[Path] = []
 
     def start(self, job: Job):
@@ -766,6 +775,7 @@ class Exporter(QObject):
 
     # ---------------------------------------------------------------- saving
     def _run(self, job: Job):
+        self.made_parts = None if job.preset == "copy" else job.parts
         if job.preset == "audio":
             self._sound_only(job)
             return
@@ -808,6 +818,7 @@ class Exporter(QObject):
         sound_new = kind == "mix" or job.edit.sound_changed()
         kf = edits.keyframes(job.source) if (len(parts) > 1 or sound_new) else []
         real = [(edits.key_before(kf, a) if kf else a, b) for a, b in parts]
+        self.made_parts = real if kf else None
         extra, music_in, _tf, _srt, keep_caps = [], None, "", "", []
         if len(parts) == 1:
             a0, b0 = real[0]

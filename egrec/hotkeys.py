@@ -328,7 +328,10 @@ ACTIONS = [
     Action("key_tool_hand", EDITOR, tr("Hand tool"), "", "H"),
     Action("key_tool_zoom", EDITOR, tr("Zoom tool"), "", "Z"),
     Action("key_save_frame", EDITOR, tr("Save this frame as a picture"), "", "P, Ctrl+Shift+E"),
-    Action("key_save_part", EDITOR, tr("Save the part"), "", "Ctrl+S"),
+    Action("key_save_part", EDITOR, tr("Save over the clip"), tr("The clip becomes what's in the editor; the old one "
+                                                               "goes to the Recycle Bin."), "Ctrl+S"),
+    Action("key_save_as", EDITOR, tr("Save as a new file"), tr("Where you choose; the clip stays as it is."),
+           "Ctrl+Shift+S"),
     Action("key_editor_delete", EDITOR, tr("Delete this clip"), tr("Moves it to the Recycle Bin; Undo brings it back. With "
                                                            "pieces selected, deletes those instead."), "Del"),
     Action("key_editor_rename", EDITOR, tr("Rename"), "", "F2"),

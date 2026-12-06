@@ -168,6 +168,23 @@ class WordsWhenRoom(QObject):
             b.setAccessibleName(words)
 
 
+class ResetButton(QPushButton):
+    """↻ at the end of an option's row: the option back to how it starts. Always in its place (nothing moves when an
+    option changes), dim and not clickable while there's nothing to reset."""
+
+    def __init__(self, what: str):
+        super().__init__()
+        self.setProperty("kind", "ghost")
+        self.setIcon(theme.icon("refresh"))
+        self.setIconSize(QSize(13, 13))
+        self.setFixedSize(26, 26)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip(tr("Reset: {what}", what=what))
+        self.setAccessibleName(tr("Reset: {what}", what=what))
+        self.setStyleSheet("QPushButton { padding: 0; min-height: 0; }")
+        self.setEnabled(False)
+
+
 def hline() -> QFrame:
     f = QFrame()
     f.setObjectName("hline")

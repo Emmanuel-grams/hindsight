@@ -11,9 +11,9 @@ from pathlib import Path
 
 from dataclasses import replace as _replace
 
-from PySide6.QtCore import QEvent, QFileInfo, QMimeData, QRectF, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QEvent, QFile, QFileInfo, QMimeData, QRectF, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QDrag, QFontMetrics, QPainter, QPainterPath, QPen, QPixmap
-from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDialog,
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDialog, QFileDialog,
                                QFileIconProvider, QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget,
                                QListWidgetItem, QMenu, QProgressBar, QScrollArea, QSplitter,
                                QSizePolicy, QSlider, QSpinBox, QStackedWidget, QStyle, QStyledItemDelegate, QToolButton, QVBoxLayout,
@@ -1188,7 +1188,11 @@ class Editor(QWidget, EditorExtras):
         foot.setContentsMargins(16, 12, 16, 16)
         foot.setSpacing(10)
         outer.addLayout(foot)
-        il.addWidget(theme.label(tr("Part to save"), "Strong"))
+        self._resets: list = []                 # each option's ↻ (EditorExtras._reset_btn), with its test
+        self._built = False
+        self._head(il, tr("Part to save"),
+                   lambda: not self._moving() or (self.seq.is_whole() and not self.seq.has_range()),
+                   lambda: self._moving() and self.tv.start_over())
         self.range_text = QLabel("")
         self.range_text.setFont(look.tabular("Body"))
         il.addWidget(self.range_text)
@@ -1204,7 +1208,7 @@ class Editor(QWidget, EditorExtras):
         il.addLayout(row)
         self._build_parts(il)
         il.addWidget(hline())
-        il.addWidget(theme.label(tr("Save as"), "Strong"))
+        self._head(il, tr("How it's saved"), lambda: self.preset == "copy", lambda: self._pick("copy"))
         self.options: dict[str, OptionCard] = {}
         for key, (title, text) in exporter.PRESETS.items():
             c = OptionCard(key, title, text)
@@ -1224,8 +1228,14 @@ class Editor(QWidget, EditorExtras):
         self.custom_mb.setAccessibleName(tr("Size limit, in megabytes"))
         self.custom_mb.setKeyboardTracking(False)
         self.custom_mb.valueChanged.connect(lambda v: self._choice("export_mb", int(v)))
-        self.options["share"].extra.addWidget(self.target)
-        self.options["share"].extra.addWidget(self.custom_mb)
+        self.target_row = self._resettable(self._bare_row(self.target), tr("Where it's going"),
+                                           lambda: self._setting_default("export_target"),
+                                           lambda: self._reset_setting("export_target", self.target))
+        self.custom_mb_row = self._resettable(self._bare_row(self.custom_mb), tr("Size limit"),
+                                              lambda: self._setting_default("export_mb"),
+                                              lambda: self._reset_setting("export_mb", self.custom_mb))
+        self.options["share"].extra.addWidget(self.target_row)
+        self.options["share"].extra.addWidget(self.custom_mb_row)
         # GIF: its width and frame rate
         grow = QHBoxLayout()
         grow.setSpacing(6)
@@ -1241,13 +1251,23 @@ class Editor(QWidget, EditorExtras):
         self.gif_fps.activated.connect(lambda _: self._choice("gif_fps", self.gif_fps.currentData()))
         grow.addWidget(self.gif_width, 1)
         grow.addWidget(self.gif_fps, 1)
-        self.options["gif"].extra.addLayout(grow)
+        self.gif_row = QWidget()
+        grow.setContentsMargins(0, 0, 0, 0)
+        self.gif_row.setLayout(grow)
+        self._resettable(self.gif_row, tr("GIF size and frames"),
+                         lambda: self._setting_default("gif_width") and self._setting_default("gif_fps"),
+                         lambda: (self._reset_setting("gif_width", self.gif_width),
+                                  self._reset_setting("gif_fps", self.gif_fps)))
+        self.options["gif"].extra.addWidget(self.gif_row)
         self.audio_fmt = Combo()
         self.audio_fmt.setAccessibleName(tr("Sound format"))
         for k, text in exporter.AUDIO_FORMATS:
             self.audio_fmt.addItem(text, k)
         self.audio_fmt.activated.connect(lambda _: self._choice("export_audio_format", self.audio_fmt.currentData()))
-        self.options["audio"].extra.addWidget(self.audio_fmt)
+        self.audio_fmt_row = self._resettable(self._bare_row(self.audio_fmt), tr("Sound format"),
+                                              lambda: self._setting_default("export_audio_format"),
+                                              lambda: self._reset_setting("export_audio_format", self.audio_fmt))
+        self.options["audio"].extra.addWidget(self.audio_fmt_row)
         self.hint = theme.label("", "Caption")
         self.hint.setWordWrap(True)
         il.addWidget(self.hint)
@@ -1275,7 +1295,14 @@ class Editor(QWidget, EditorExtras):
             self.speed.addItem(text, v)
         self.speed.activated.connect(lambda _: self._choice("export_speed", float(self.speed.currentData())))
         self.picture_rows = []
-        for label, w in ((tr("Shape"), self.shape), (tr("Fill"), self.fill), (tr("Part"), self.crop_pos), (tr("Speed"), self.speed)):
+        for label, w, is_default, reset in (
+                (tr("Shape"), self.shape, lambda: self._setting_default("export_shape"),
+                 lambda: self._reset_setting("export_shape", self.shape)),
+                (tr("Fill"), self.fill, lambda: self._setting_default("export_fill"),
+                 lambda: self._reset_setting("export_fill", self.fill)),
+                (tr("Part"), self.crop_pos, lambda: self.crop_pos.value() == 50, lambda: self.crop_pos.setValue(50)),
+                (tr("Speed"), self.speed, lambda: self._setting_default("export_speed"),
+                 lambda: self._reset_setting("export_speed", self.speed))):
             box = QWidget()
             row = QHBoxLayout(box)
             row.setContentsMargins(0, 0, 0, 0)
@@ -1284,6 +1311,7 @@ class Editor(QWidget, EditorExtras):
             lab.setFixedWidth(LABEL_W)
             row.addWidget(lab)
             row.addWidget(w, 1)
+            self._resettable(box, label, is_default, reset)
             il.addWidget(box)
             self.picture_rows.append(box)
         self.fill_row, self.part_row = self.picture_rows[1], self.picture_rows[2]
@@ -1298,7 +1326,12 @@ class Editor(QWidget, EditorExtras):
         fl = QVBoxLayout(fb)
         fl.setContentsMargins(LABEL_W + 8, 0, 0, 0)
         fl.setSpacing(2)
-        fl.addWidget(self.follow_box)
+        frow = QHBoxLayout()
+        frow.setSpacing(8)
+        frow.addWidget(self.follow_box, 1)
+        frow.addWidget(self._reset_btn(tr("Follow the action"), lambda: not self.follow_box.isChecked(),
+                                       lambda: self.follow_box.setChecked(False)))
+        fl.addLayout(frow)
         fl.addWidget(self.follow_text)
         self.follow_row = fb
         il.insertWidget(il.indexOf(self.part_row) + 1, fb)
@@ -1319,6 +1352,8 @@ class Editor(QWidget, EditorExtras):
         self.sound.currentIndexChanged.connect(lambda _: self._mix_changed())
         self.sound.activated.connect(lambda _: setattr(self, "_auto_heard", False))
         srow.addWidget(self.sound, 1)
+        srow.addWidget(self._reset_btn(tr("Tracks"), lambda: self.sound.currentData() in (None, "all") or self._auto_heard,
+                                       self._reset_sound_choice))
         il.addLayout(srow)
         self.mix_note = theme.label("", "Caption")
         self.mix_note.setWordWrap(True)
@@ -1362,16 +1397,30 @@ class Editor(QWidget, EditorExtras):
         self.res_row = [self.res_show, self.res_copy, self.res_open]
         self.status.hide()
         foot.addWidget(self.status)
+        rrow = QHBoxLayout()
+        self.reset_all_btn = button(tr("Reset everything"), "link")
+        self.reset_all_btn.setToolTip(tr("Every option and change back to how it starts: the whole clip, every track "
+                                         "as recorded, no music or captions. Undo brings it all back."))
+        self.reset_all_btn.clicked.connect(self.reset_everything)
+        self.reset_all_btn.setEnabled(False)
+        rrow.addWidget(self.reset_all_btn)
+        rrow.addStretch(1)
+        foot.addLayout(rrow)
         brow = QHBoxLayout()
+        brow.setSpacing(6)
         self.cancel_btn = button(tr("Cancel"))
         self.cancel_btn.clicked.connect(self.exporter.cancel)
         self.cancel_btn.hide()
+        self.save_as_btn = button(tr("Save as…"))
+        self.save_as_btn.clicked.connect(self.save_as)
         self.save_btn = accent_button(tr("Save"))
-        self.save_btn.setToolTip(theme.tip(tr("Save the part as a new file; the clip itself stays as it is"), "Ctrl+S"))
         self.save_btn.clicked.connect(self.save)
-        brow.addWidget(self.cancel_btn)
-        brow.addWidget(self.save_btn, 1)
+        for b in (self.cancel_btn, self.save_as_btn, self.save_btn):      # half the row each, whatever the words
+            b.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+            brow.addWidget(b, 1)
         foot.addLayout(brow)
+        self._replacing = None                  # Save over the clip: (the clip, where it ends up) while it's saved
+        self._save_why = ""                     # why Save can't put this in the clip's place, when it can't
         body.addWidget(ins)
         self.inspector = ins
         for c in ins.findChildren(QComboBox):           # a long choice shortened in its box, never the panel widened
@@ -1411,12 +1460,15 @@ class Editor(QWidget, EditorExtras):
             "key_zoom_in": ed(lambda: self.tv.zoom_by(1.5)), "key_zoom_out": ed(lambda: self.tv.zoom_by(1 / 1.5)),
             "key_zoom_fit": ed(self.tv.fit),
             **{setting: ed(lambda k=key: self.tv.set_tool(k)) for key, _n, setting, *_ in tl.TOOLS},
-            "key_save_frame": self.save_frame, "key_save_part": self.save, "key_close": self._escape,
+            "key_save_frame": self.save_frame, "key_save_part": self.save, "key_save_as": self.save_as,
+            "key_close": self._escape,
             "key_full_screen": lambda: self.set_full(not self.full),
             "key_editor_rename": self._rename, "key_editor_copy": self._copy,
             "key_editor_delete": self._delete_key})
         settings.changed.connect(lambda k: k in self.keys.shortcuts and self._key_tips())
         self._key_tips()
+        self._built = True
+        self._resets_ui()
 
     def _key_tips(self):
         """Tooltips with the keys chosen in Settings."""
@@ -1445,7 +1497,9 @@ class Editor(QWidget, EditorExtras):
                 (self.fit_btn, tr("Zoom to fit the whole timeline"), "key_zoom_fit"),
                 (self.zoom_in_btn, tr("Zoom in"), "key_zoom_in"),
                 (self.clear_btn, tr("In and Out taken away: the whole timeline is saved"), "key_clear_marks"),
-                (self.save_btn, tr("Save the part as a new file; the clip itself stays as it is"), "key_save_part"),
+                (self.save_btn, tr("Save over the clip: it becomes what you see here. The old one goes to the "
+                                   "Recycle Bin."), "key_save_part"),
+                (self.save_as_btn, tr("Save as a new file, where you choose; the clip stays as it is"), "key_save_as"),
                 (self.full_btn, tr("Full screen: just the picture, as big as the screen"), "key_full_screen")):
             w.setToolTip(theme.tip(text, t(key)))
         self.frame_save_act.setText(tr("Save this frame as a picture") + (f"\t{t('key_save_frame')}"
@@ -1540,7 +1594,8 @@ class Editor(QWidget, EditorExtras):
         moving = item.kind != "screenshot"
         self.transport.setVisible(moving)
         self.timeline.setVisible(moving)
-        for w in (self.in_btn, self.out_btn, self.save_btn, self.sound, self.mix_note, self.hint, self.range_text):
+        for w in (self.in_btn, self.out_btn, self.save_btn, self.save_as_btn, self.sound, self.mix_note, self.hint,
+                  self.range_text):
             w.setEnabled(moving)
         for c in self.options.values():
             c.setVisible(moving)
@@ -2006,7 +2061,7 @@ class Editor(QWidget, EditorExtras):
         self.audio_fmt.setCurrentIndex(max(0, self.audio_fmt.findData(s["export_audio_format"])))
 
     def _choice(self, key: str, value):
-        """A choice in Save as: kept for next time, and shown."""
+        """A choice in how it's saved: kept for next time, and shown."""
         self.s.set(key, value)
         self._picture_state()
         self._preview_picture()
@@ -2046,11 +2101,10 @@ class Editor(QWidget, EditorExtras):
         share, copy, gif = self.preset == "share", self.preset == "copy", self.preset == "gif"
         audio = self.preset == "audio"
         tgt = exporter.TARGET.get(self.target.currentData() or "", exporter.TARGETS[0])
-        self.target.setVisible(share)
-        self.custom_mb.setVisible(share and tgt.limit_mb < 0)
-        self.gif_width.setVisible(gif)
-        self.gif_fps.setVisible(gif)
-        self.audio_fmt.setVisible(audio)
+        self.target_row.setVisible(share)
+        self.custom_mb_row.setVisible(share and tgt.limit_mb < 0)
+        self.gif_row.setVisible(gif)
+        self.audio_fmt_row.setVisible(audio)
         forced = share and tgt.vertical
         upright = not copy and not audio and (forced or self.shape.current == 1)
         self.shape.setEnabled(not copy and not audio and not forced)
@@ -2139,6 +2193,7 @@ class Editor(QWidget, EditorExtras):
             self._follow_shown()
             self._edit_changed()
             self._crop_preview()
+        self._resets_ui()
 
     def _follow_find(self, it):
         from . import follow
@@ -2224,34 +2279,123 @@ class Editor(QWidget, EditorExtras):
             lines += more
             if more_role == "warn":
                 role = "warn"
+        why = self._replace_why()
+        lines.append(why)                       # why Save can't take the clip's place, when it can't
         text = "\n".join(x for x in lines if x)
         self.hint.setText(text)
         self.hint.setProperty("role", role)
         self.hint.setVisible(bool(text))
         self.hint.style().unpolish(self.hint)
         self.hint.style().polish(self.hint)
+        self._save_ui(why)
+        self._resets_ui()
 
-    def save(self):
-        if not self.item or self.exporter.busy or self.item.kind == "screenshot":
+    def _can_save(self) -> bool:
+        it = self.item
+        return it is not None and it.kind != "screenshot" and not self.exporter.busy and self._replacing is None
+
+    def _replace_why(self) -> str:
+        """Why Save can't put what's in the editor in the clip's place ("" when it can)."""
+        it, p = self.item, self.preset
+        if it is None or it.kind == "screenshot":
+            return ""
+        if p == "gif":
+            return tr("A GIF can't take the clip's place: Save as makes it a file of its own.")
+        if it.kind == "audio" and p != "audio":
+            return tr("A sound clip is saved over only as sound: choose Sound only, or use Save as.")
+        if it.kind != "audio" and p == "audio":
+            return tr("Sound only can't take the video's place: Save as makes it a file of its own.")
+        if p == "audio" and len(exporter.sound_paths(self._job())) > 1:
+            return tr("A file for each track can't take the clip's place: choose one sound, or use Save as.")
+        return ""
+
+    def _save_ui(self, why: str | None = None):
+        if not getattr(self, "_built", False):
             return
+        moving = self.item is not None and self.item.kind != "screenshot"
+        self._save_why = self._replace_why() if why is None else why
+        idle = not self.exporter.busy and self._replacing is None
+        self.save_btn.setEnabled(moving and idle and not self._save_why)
+        self.save_as_btn.setEnabled(moving and idle)
+
+    def _ready_job(self) -> exporter.Job | None:
+        """What Save would make, or None when something has to be chosen first (said in the panel)."""
         job = self._job()
         if (self.sound.currentData() == "heard" and not self.mixer.heard()) or (
                 job.preset == "audio" and not exporter.sound_paths(job)):
             self.sound.setFocus()
             self._mix_changed()
-            return
+            return None
         plan = exporter.plan(job) if job.preset not in ("copy", "audio") else None
         if isinstance(plan, str):
             self._update_hint()
+            return None
+        return job
+
+    def save(self):
+        """Save over the clip: it becomes what's in the editor. The new file is made beside it first; only once it's
+        whole does it take the clip's place, and the old clip goes to the Recycle Bin."""
+        if not self._can_save():
             return
+        why = self._replace_why()
+        if why:
+            self.notify(why, "warn")
+            return
+        job = self._ready_job()
+        if job is None:
+            return
+        src = Path(job.source)
+        ext = "." + job.audio_format if job.preset == "audio" else ".mp4"
+        final = src.with_suffix(ext)
+        if os.path.normcase(str(final)) != os.path.normcase(str(src)) and final.exists():
+            final = exporter._free(src, "edit", ext)        # another file has the name it would take
+        made = src.with_name(f"~{src.stem} (saving){ext}")  # "~": not taken for a clip while it's made
+        self._replacing = (str(src), str(final), job)
+        self._start(_replace(job, dest=str(made)))
+
+    def save_as(self):
+        """Save as a new file, named and put where you choose; the clip stays as it is."""
+        if not self._can_save():
+            return
+        job = self._ready_job()
+        if job is None:
+            return
+        if job.preset == "audio":
+            outs = exporter.sound_paths(job)
+            ext = outs[0][0].suffix
+            name = outs[0][0].name if len(outs) == 1 else Path(job.source).stem + ext
+        else:
+            first = exporter.out_path(job)
+            ext, name = first.suffix, first.name
+        folder = self.s["editor_save_dir"]
+        if not folder or not os.path.isdir(folder):
+            folder = str(Path(job.source).parent)
+        kinds = {".mp4": tr("Video"), ".gif": "GIF"}
+        filt = f"{kinds.get(ext, ext[1:].upper())} (*{ext})"
+        path, _ = QFileDialog.getSaveFileName(self.window(), tr("Save as a new file"), str(Path(folder) / name), filt)
+        if not path:
+            return
+        path = os.path.normpath(path)
+        if not path.lower().endswith(ext):
+            path += ext
+        self.s.set("editor_save_dir", str(Path(path).parent))
+        if os.path.normcase(path) == os.path.normcase(os.path.normpath(job.source)):
+            self.save()                         # the clip itself chosen: saved over it, the safe way
+            return
+        self._start(_replace(job, dest=path))
+
+    def _start(self, job: exporter.Job):
         self.status.show()
         self.bar.show()
         self.bar.setValue(0)
         self.status_text.setProperty("role", "dim")
+        self.status_text.style().unpolish(self.status_text)
+        self.status_text.style().polish(self.status_text)
         self.status_text.setText(tr("Saving…"))
         for w in self.res_row:
             w.hide()
-        self.save_btn.setEnabled(False)
+        self.save_btn.hide()
+        self.save_as_btn.hide()
         self.cancel_btn.show()
         self.exporter.start(job)
 
@@ -2259,27 +2403,161 @@ class Editor(QWidget, EditorExtras):
         self.bar.setValue(int(f * 1000))
         self.status_text.setText(tr("Saving… {number} %", number=int(f * 100)))
 
-    def _exported(self, ok: bool, path: str, msg: str):
-        self.save_btn.setEnabled(True)
-        self.cancel_btn.hide()
-        self.bar.hide()
-        self.status_text.setProperty("role", "good" if ok else "bad")
+    def _said(self, text: str, role: str):
+        self.status_text.setText(text)
+        self.status_text.setProperty("role", role)
         self.status_text.style().unpolish(self.status_text)
         self.status_text.style().polish(self.status_text)
+
+    def _exported(self, ok: bool, path: str, msg: str):
+        self.cancel_btn.hide()
+        self.save_btn.show()
+        self.save_as_btn.show()
+        self.bar.hide()
+        repl = self._replacing
+        if ok and repl is not None:
+            self._swap_in(repl, path)
+            return
+        self._replacing = None
+        self._save_ui()
         if ok:
             saved = [p for p in (self.exporter.saved or [path]) if os.path.exists(p)] or [path]
             self._last_saved = path
             size = sum(os.path.getsize(p) for p in saved if os.path.exists(p))
             if len(saved) > 1:
-                self.status_text.setText(tr("Saved {count} files, one for each track ({size_text})", count=len(saved), size_text=size_text(size)))
+                self._said(tr("Saved {count} files, one for each track ({size_text})", count=len(saved), size_text=size_text(size)), "good")
             else:
-                self.status_text.setText(tr("Saved as {name} ({size_text})", name=Path(path).name, size_text=size_text(size)))
+                self._said(tr("Saved as {name} ({size_text})", name=Path(path).name, size_text=size_text(size)), "good")
             for w in self.res_row:
                 w.show()
             for p in saved:
                 self.library.add(p)
         else:
-            self.status_text.setText(msg)
+            self._said(msg, "bad")
+
+    # ---------------------------------------------------------------- saving over the clip
+    def _swap_in(self, repl: tuple, made: str):
+        """Save over the clip, its second half: the player lets go of the clip, then the new file takes its place."""
+        old, final, job = repl
+        here = self.item is not None and os.path.normcase(self.item.path) == os.path.normcase(old)
+        if here:
+            self._flush_timeline()
+            if self.view is not None:
+                self.view.unload()
+        self._said(tr("Putting it in the clip's place…"), "dim")
+        self._swap = {"old": old, "final": final, "made": made, "job": job, "here": here, "tries": 0,
+                      "recycled": False, "meta": lib.read_meta(old), "parts": self.exporter.made_parts}
+        QTimer.singleShot(150, self._swap_try)
+
+    def _swap_try(self):
+        st = self._swap
+        old, final, made = st["old"], st["final"], st["made"]
+        try:
+            if os.path.exists(old):
+                got = QFile.moveToTrash(old)
+                st["recycled"] = bool(got[0] if isinstance(got, tuple) else got)
+                if not st["recycled"] and os.path.normcase(final) != os.path.normcase(old):
+                    os.remove(old)              # no Recycle Bin on that drive: changed for good, as Save says
+            os.replace(made, final)             # (over the clip itself when it couldn't be recycled)
+        except OSError:
+            st["tries"] += 1
+            if st["tries"] < 12:                # something else still has it open: a few seconds' patience
+                QTimer.singleShot(250, self._swap_try)
+            else:
+                self._swap_failed()
+            return
+        self._replacing = None
+        self._save_tl.stop()                    # the timeline's edits are in the file now: not kept for it again
+        if os.path.normcase(final) != os.path.normcase(old):
+            side = old + ".json"
+            if os.path.exists(side):
+                try:
+                    os.replace(side, final + ".json")
+                except OSError:
+                    pass
+            if os.path.normcase(old) in self.library.stars:
+                self.library.stars.discard(os.path.normcase(old))
+                self.library.set_star(final, True)
+            self.library.moved(old, final)
+        lib.write_meta(final, **self._notes_after(st["meta"], st["job"], st["parts"], final))
+        self.library.remove(old)
+        self.library.add(final)
+        size = os.path.getsize(final) if os.path.exists(final) else 0
+        text = tr("Saved over the clip ({size_text}).", size_text=size_text(size))
+        if st["recycled"]:
+            text += " " + tr("The old one is in the Recycle Bin.")
+        self._last_saved = final
+        if st["here"] and (self.item is None or os.path.normcase(self.item.path) == os.path.normcase(old)):
+            self.load(final)                    # the clip as it is now, to go on from
+            self.status.show()
+            self._said(text, "good")
+            for w in self.res_row:
+                w.setVisible(w is not self.res_open)
+        else:
+            self.notify(text, "good")
+        self._save_ui()
+
+    def _swap_failed(self):
+        """The clip stayed open in another program: what was made is kept as a file of its own instead."""
+        st = self._swap
+        self._replacing = None
+        old, made = st["old"], st["made"]
+        keep = exporter._free(Path(old), "edit", Path(made).suffix)
+        try:
+            os.replace(made, keep)
+            self.library.add(str(keep))
+            self._last_saved = str(keep)
+            text = tr("The clip couldn't be replaced: is it open in another program? What you made is saved as "
+                      "{name}.", name=keep.name)
+        except OSError:
+            text = tr("The clip couldn't be replaced: is it open in another program?")
+        if st["here"] and os.path.exists(old) and self.item is not None and \
+                os.path.normcase(self.item.path) == os.path.normcase(old):
+            self._reload_player(min(self.tv.pos, self.seq.length), True)
+        self.status.show()
+        self._said(text, "bad")
+        self._save_ui()
+
+    def _notes_after(self, meta: dict, job: exporter.Job, made: list | None, path: str) -> dict:
+        """The clip's notes for what it is now. Its pieces, In and Out are in the file itself, so the timeline starts
+        afresh; markers, the card's moment and captions move to where their moments are now (and go if those were
+        cut); the tracks' names stay only if every track was kept as it was. made: where the parts really started
+        (Same quality starts on a key picture; None: one part, from the key picture before it, found by its length)."""
+        parts = list(made or job.parts)
+        if made is None and job.preset == "copy" and len(parts) == 1:
+            a, b = parts[0]
+            got = float(lib.probe(path).get("duration") or 0.0)
+            parts = [(max(0.0, a - max(0.0, got - (b - a))), b)] if got else parts
+        speed = job.speed if job.preset != "copy" else 1.0
+
+        def moved(t):
+            at = 0.0
+            for a, b in parts:
+                if a - 1e-6 <= t <= b + 1e-6:
+                    return round((at + t - a) / max(0.05, speed), 3)
+                at += b - a
+            return None
+        out: dict = {"timeline": None}
+        marks = [m for m in (moved(float(t)) for t in meta.get("markers") or [] if isinstance(t, (int, float)))
+                 if m is not None]
+        out["markers"] = marks or None
+        c = meta.get("cover")
+        out["cover"] = moved(float(c)) if isinstance(c, (int, float)) else None
+        caps = meta.get("captions")
+        if isinstance(caps, dict) and caps.get("lines"):
+            burned = job.edit.captions_burn and job.preset != "copy"
+            lines = []
+            for line in caps["lines"] if not burned else []:
+                if len(line) != 3:
+                    continue
+                a, b = moved(float(line[0])), moved(float(line[1]))
+                if a is not None:
+                    lines.append([a, b if b is not None else round(a + (float(line[1]) - float(line[0])) / speed, 3),
+                                  line[2]])
+            out["captions"] = {**caps, "lines": lines} if lines else None
+        if not (job.preset in ("copy", "high") and job.sound == "all" and job.edit.music is None):
+            out["tracks"], out["programs"] = None, None
+        return out
 
     # ---------------------------------------------------------------- the file
     def _star(self, on: bool):
