@@ -272,7 +272,7 @@ The person model runs on ONNX Runtime with DirectML (`onnxruntime-directml` and 
 helper process: Hindsight started again with `--person-key`.
 
 `build.ps1` makes `dist\Hindsight\Hindsight.exe`, which needs no Python, and `installer\make_installer.ps1` turns
-that into `releases\Hindsight-Setup-1.0.0.exe` with Inno Setup 7 (`-Build` runs `build.ps1` first). The installer
+that into `releases\Hindsight-Setup-<version>.exe` with Inno Setup 7 (`-Build` runs `build.ps1` first). The installer
 needs no administrator rights (it installs for you alone unless you choose everyone), can start Hindsight when you
 sign in, and leaves your clips, recordings and settings in place when it is uninstalled.
 
