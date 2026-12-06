@@ -13,6 +13,7 @@ from dataclasses import dataclass
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QKeySequence, QShortcut
+from .i18n import tr
 
 WM_HOTKEY = 0x0312
 MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, MOD_NOREPEAT = 0x1, 0x2, 0x4, 0x8, 0x4000
@@ -174,7 +175,7 @@ def split(value: str) -> list[str]:
 
 
 def show(value: str) -> str:
-    return " or ".join(split(value)) or "None"
+    return tr(" or ").join(split(value)) or tr("None")
 
 
 def event_keys(e) -> str | None:
@@ -247,54 +248,99 @@ class Action:
 
 
 ACTIONS = [
-    Action("hotkey_save", EVERYWHERE, "Save a clip", "Keeps what instant replay holds as a clip.", "Alt+F10"),
-    Action("hotkey_save_30", EVERYWHERE, "Save the last 30 seconds", "A short clip, however long the replay is.", ""),
-    Action("hotkey_save_120", EVERYWHERE, "Save the last 2 minutes", "", ""),
-    Action("hotkey_record", EVERYWHERE, "Start or stop recording", "Records until you press it again.", "Alt+F9"),
-    Action("hotkey_record_sound", EVERYWHERE, "Start or stop recording sound only",
-           "Records what's heard, without the picture, in a sound file of its own.", ""),
-    Action("hotkey_replay", EVERYWHERE, "Turn instant replay on or off", "", "Alt+Shift+F10"),
-    Action("hotkey_marker", EVERYWHERE, "Mark a moment", "Puts a marker in the recording or replay, to find it later.",
+    Action("hotkey_save", EVERYWHERE, tr("Save a clip"), tr("Keeps what instant replay holds as a clip."), "Alt+F10"),
+    Action("hotkey_save_30", EVERYWHERE, tr("Save the last 30 seconds"), tr("A short clip, however long the replay is."), ""),
+    Action("hotkey_save_120", EVERYWHERE, tr("Save the last 2 minutes"),
+           tr("A longer clip, if instant replay holds that much."), ""),
+    Action("hotkey_record", EVERYWHERE, tr("Start or stop recording"), tr("Records until you press it again."), "Alt+F9"),
+    Action("hotkey_record_sound", EVERYWHERE, tr("Start or stop recording sound only"),
+           tr("Records what's heard, without the picture, in a sound file of its own."), ""),
+    Action("hotkey_replay", EVERYWHERE, tr("Turn instant replay on or off"),
+           tr("While it's off, nothing is kept to save as a clip."), "Alt+Shift+F10"),
+    Action("hotkey_marker", EVERYWHERE, tr("Mark a moment"), tr("Puts a marker in the recording or replay, to find it later."),
            "Alt+F8"),
-    Action("hotkey_screenshot", EVERYWHERE, "Take a screenshot", "Saves a picture of what's being captured.", "Alt+F12"),
-    Action("hotkey_pause", EVERYWHERE, "Pause or resume recording", "The paused part is left out of the recording.",
+    Action("hotkey_screenshot", EVERYWHERE, tr("Take a screenshot"), tr("Saves a picture of what's being captured."), "Alt+F12"),
+    Action("hotkey_pause", EVERYWHERE, tr("Pause or resume recording"), tr("The paused part is left out of the recording."),
            "Alt+Shift+F9"),
-    Action("hotkey_mute", EVERYWHERE, "Microphone off or on", "Silence on the microphone's track until you press it "
-           "again.", "Alt+F7"),
-    Action("hotkey_pip", EVERYWHERE, "Picture in picture", "Shows or hides the preview on top of every app.", ""),
-    Action("key_page_capture", WINDOW, "Go to Capture", "", "Ctrl+1"),
-    Action("key_page_clips", WINDOW, "Go to Clips", "", "Ctrl+2"),
-    Action("key_page_mic", WINDOW, "Go to Microphone", "", "Ctrl+3"),
-    Action("key_settings", WINDOW, "Open Settings", "", "Ctrl+,"),
-    Action("key_clips_delete", CLIPS, "Delete", "Moves the selected clips to the Recycle Bin; Undo brings them back.", "Del"),
-    Action("key_clips_rename", CLIPS, "Rename", "", "F2"),
-    Action("key_clips_copy", CLIPS, "Copy", "Copies the selected files, to paste in a chat or a folder.", "Ctrl+C"),
-    Action("key_clips_search", CLIPS, "Search", "", "Ctrl+F"),
-    Action("key_play", EDITOR, "Play or pause", "", "Space"),
-    Action("key_play_only", EDITOR, "Play", "", "L"),
-    Action("key_pause", EDITOR, "Pause", "", "K"),
-    Action("key_frame_back", EDITOR, "One frame back", "", "Left"),
-    Action("key_frame_on", EDITOR, "One frame on", "", "Right"),
-    Action("key_second_back", EDITOR, "One second back", "", "Shift+Left"),
-    Action("key_second_on", EDITOR, "One second on", "", "Shift+Right"),
-    Action("key_five_back", EDITOR, "Five seconds back", "", "J, Ctrl+Left"),
-    Action("key_five_on", EDITOR, "Five seconds on", "", "Ctrl+Right"),
-    Action("key_to_start", EDITOR, "To the beginning", "", "Home"),
-    Action("key_to_end", EDITOR, "To the end", "", "End"),
-    Action("key_set_in", EDITOR, "Start the part here", "", "I"),
-    Action("key_set_out", EDITOR, "End the part here", "", "O"),
-    Action("key_go_in", EDITOR, "To the part's start", "", "["),
-    Action("key_go_out", EDITOR, "To the part's end", "", "]"),
-    Action("key_split", EDITOR, "Split the clip here", "Into parts: each can be left out, or its sound changed.", "S"),
-    Action("key_drop_part", EDITOR, "Leave out this part, or keep it again", "", "X"),
-    Action("key_save_frame", EDITOR, "Save this frame as a picture", "", "P"),
-    Action("key_save_part", EDITOR, "Save the part", "", "Ctrl+S"),
-    Action("key_editor_delete", EDITOR, "Delete this clip", "Moves it to the Recycle Bin; Undo brings it back.", "Del"),
-    Action("key_editor_rename", EDITOR, "Rename", "", "F2"),
-    Action("key_editor_copy", EDITOR, "Copy", "", "Ctrl+C"),
-    Action("key_close", EDITOR, "Back to Clips", "", "Esc"),
+    Action("hotkey_mute", EVERYWHERE, tr("Microphone off or on"), tr("Silence on the microphone's track until you press it "
+           "again."), "Alt+F7"),
+    Action("hotkey_pip", EVERYWHERE, tr("Picture in picture"), tr("Shows or hides the preview on top of every app."), ""),
+    Action("hotkey_panel", EVERYWHERE, tr("Open the panel over the game"), tr("Save, record, the microphone, the last clip "
+           "and more, without leaving the game."), "Alt+F11"),
+    Action("hotkey_fps", EVERYWHERE, tr("Show or hide the frame rate"), tr("How many frames a second the game in front draws, "
+           "in a corner."), ""),
+    Action("key_page_capture", WINDOW, tr("Go to Capture"), "", "Ctrl+1"),
+    Action("key_page_clips", WINDOW, tr("Go to Clips"), "", "Ctrl+2"),
+    Action("key_page_mic", WINDOW, tr("Go to Microphone"), "", "Ctrl+3"),
+    Action("key_settings", WINDOW, tr("Open Settings"), "", "Ctrl+,"),
+    Action("key_clips_delete", CLIPS, tr("Delete"), tr("Moves the selected clips to the Recycle Bin; Undo brings them back."), "Del"),
+    Action("key_clips_rename", CLIPS, tr("Rename"), "", "F2"),
+    Action("key_clips_copy", CLIPS, tr("Copy"), tr("Copies the selected files, to paste in a chat or a folder."), "Ctrl+C"),
+    Action("key_clips_search", CLIPS, tr("Search"), "", "Ctrl+F"),
+    # the clip editor: Premiere Pro's keys
+    Action("key_play", EDITOR, tr("Play or pause"), "", "Space"),
+    Action("key_play_only", EDITOR, tr("Play forward"), tr("Again: faster (2×, 4×, 8×)."), "L"),
+    Action("key_pause", EDITOR, tr("Stop"), "", "K"),
+    Action("key_shuttle_back", EDITOR, tr("Play backward"), tr("Again: faster."), "J"),
+    Action("key_frame_back", EDITOR, tr("One frame back"), "", "Left"),
+    Action("key_frame_on", EDITOR, tr("One frame on"), "", "Right"),
+    Action("key_second_back", EDITOR, tr("Five frames back"), "", "Shift+Left"),
+    Action("key_second_on", EDITOR, tr("Five frames on"), "", "Shift+Right"),
+    Action("key_five_back", EDITOR, tr("Five seconds back"), "", "Ctrl+Left"),
+    Action("key_five_on", EDITOR, tr("Five seconds on"), "", "Ctrl+Right"),
+    Action("key_to_start", EDITOR, tr("To the beginning"), "", "Home"),
+    Action("key_to_end", EDITOR, tr("To the end"), "", "End"),
+    Action("key_prev_edit", EDITOR, tr("To the cut before"), "", "Up"),
+    Action("key_next_edit", EDITOR, tr("To the next cut"), "", "Down"),
+    Action("key_set_in", EDITOR, tr("Mark In"), tr("The part saved starts here."), "I"),
+    Action("key_set_out", EDITOR, tr("Mark Out"), tr("The part saved ends here."), "O"),
+    Action("key_go_in", EDITOR, tr("Go to In"), "", "Shift+I, ["),
+    Action("key_go_out", EDITOR, tr("Go to Out"), "", "Shift+O, ]"),
+    Action("key_clear_marks", EDITOR, tr("Clear In and Out"), "", "Ctrl+Shift+X"),
+    Action("key_mark_piece", EDITOR, tr("Mark the piece"), tr("In and Out around the piece at the playhead."), "X"),
+    Action("key_split", EDITOR, tr("Cut at the playhead"), tr("Cuts the piece there: each part can be moved, trimmed, "
+                                                       "deleted or left out."), "Ctrl+K"),
+    Action("key_ripple_delete", EDITOR, tr("Delete the pieces selected"), tr("The rest moves up: no gap."),
+           "Shift+Del, Backspace"),
+    Action("key_drop_part", EDITOR, tr("Leave out, or keep again"), tr("The pieces selected (or the one at the playhead) "
+                                                               "stay in sight but aren't played or saved."), "Shift+E"),
+    Action("key_trim_start", EDITOR, tr("Trim the start to the playhead"), tr("What's before the playhead in its piece "
+                                                                       "goes; the rest moves up."), "Q"),
+    Action("key_trim_end", EDITOR, tr("Trim the end to the playhead"), tr("What's after the playhead in its piece goes."),
+           "W"),
+    Action("key_extract", EDITOR, tr("Extract"), tr("Takes out what's between In and Out; the rest moves up."), "'"),
+    Action("key_select_piece", EDITOR, tr("Select the piece at the playhead"), "", "D"),
+    Action("key_select_all", EDITOR, tr("Select every piece"), "", "Ctrl+A"),
+    Action("key_deselect", EDITOR, tr("Select nothing"), "", "Ctrl+Shift+A"),
+    Action("key_undo", EDITOR, tr("Undo"), "", "Ctrl+Z"),
+    Action("key_redo", EDITOR, tr("Redo"), "", "Ctrl+Shift+Z, Ctrl+Y"),
+    Action("key_add_marker", EDITOR, tr("Add a marker"), "", "M"),
+    Action("key_next_marker", EDITOR, tr("To the next marker"), "", "Shift+M"),
+    Action("key_prev_marker", EDITOR, tr("To the marker before"), "", "Ctrl+Shift+M"),
+    Action("key_snap", EDITOR, tr("Snapping on or off"), tr("Drags stop at cuts, the playhead, In, Out and markers."), "S"),
+    Action("key_zoom_in", EDITOR, tr("Zoom in"), "", "="),
+    Action("key_zoom_out", EDITOR, tr("Zoom out"), "", "-"),
+    Action("key_zoom_fit", EDITOR, tr("Zoom to fit"), tr("The whole timeline in sight."), "\\"),
+    Action("key_tool_select", EDITOR, tr("Selection tool"), "", "V"),
+    Action("key_tool_roll", EDITOR, tr("Rolling edit tool"), "", "N"),
+    Action("key_tool_slip", EDITOR, tr("Slip tool"), "", "Y"),
+    Action("key_tool_razor", EDITOR, tr("Razor tool"), "", "C"),
+    Action("key_tool_hand", EDITOR, tr("Hand tool"), "", "H"),
+    Action("key_tool_zoom", EDITOR, tr("Zoom tool"), "", "Z"),
+    Action("key_save_frame", EDITOR, tr("Save this frame as a picture"), "", "P, Ctrl+Shift+E"),
+    Action("key_save_part", EDITOR, tr("Save the part"), "", "Ctrl+S"),
+    Action("key_editor_delete", EDITOR, tr("Delete this clip"), tr("Moves it to the Recycle Bin; Undo brings it back. With "
+                                                           "pieces selected, deletes those instead."), "Del"),
+    Action("key_editor_rename", EDITOR, tr("Rename"), "", "F2"),
+    Action("key_editor_copy", EDITOR, tr("Copy"), "", "Ctrl+C"),
+    Action("key_full_screen", EDITOR, tr("Full screen"), tr("Just the picture, as big as the screen. Again, or Esc: "
+                                                            "back to the editor."), "F"),
+    Action("key_close", EDITOR, tr("Back to Clips"), "", "Esc"),
 ]
 ACTION = {a.setting: a for a in ACTIONS}
+# keys whose default changed when the clip editor took Premiere Pro's keys: (setting, the old default)
+OLD_DEFAULTS = [("key_five_back", "J, Ctrl+Left"), ("key_go_in", "["), ("key_go_out", "]"), ("key_split", "S"),
+                ("key_drop_part", "X"), ("key_save_frame", "P")]
 GLOBAL_SETTINGS = [a.setting for a in ACTIONS if a.scope == EVERYWHERE]
 
 
@@ -316,7 +362,7 @@ def first_clash(settings, setting: str, value: str) -> Action | None:
 
 
 def tip_text(value: str) -> str:
-    return " or ".join(split(value))
+    return tr(" or ").join(split(value))
 
 
 def tip(settings, setting: str) -> str:
@@ -334,7 +380,8 @@ class Bindings:
             sc = QShortcut(widget)
             sc.setContext(context)
             sc.setAutoRepeat(setting in ("key_frame_back", "key_frame_on", "key_second_back", "key_second_on",
-                                         "key_five_back", "key_five_on"))
+                                         "key_five_back", "key_five_on", "key_prev_edit", "key_next_edit",
+                                         "key_zoom_in", "key_zoom_out", "key_undo", "key_redo"))
             sc.activated.connect(fn)
             self.shortcuts[setting] = sc
             self._apply(setting)

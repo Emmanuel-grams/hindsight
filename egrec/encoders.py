@@ -13,6 +13,7 @@ import threading
 from dataclasses import dataclass, field
 
 from . import paths
+from .i18n import tr
 
 
 @dataclass
@@ -29,12 +30,41 @@ ENCODERS = [
     Encoder("nvenc", "NVIDIA NVENC", {"h264": "h264_nvenc", "hevc": "hevc_nvenc", "av1": "av1_nvenc"}, True, "d3d11"),
     Encoder("amf", "AMD AMF", {"h264": "h264_amf", "hevc": "hevc_amf", "av1": "av1_amf"}, True, "d3d11"),
     Encoder("qsv", "Intel Quick Sync", {"h264": "h264_qsv", "hevc": "hevc_qsv", "av1": "av1_qsv"}, True, "qsv"),
-    Encoder("x264", "Processor (x264)", {"h264": "libx264", "hevc": "libx265", "av1": "libsvtav1"}, False, "sw"),
+    Encoder("x264", tr("Processor (x264)"), {"h264": "libx264", "hevc": "libx265", "av1": "libsvtav1"}, False, "sw"),
 ]
 CODEC_NAMES = {"h264": "H.264", "hevc": "HEVC", "av1": "AV1"}
 
-# quality steps: standard, high, very high, near lossless
+# quality steps: standard, high, very high, near lossless (Lossless is apart: see lossless_codec)
 _Q = {"standard": 0, "high": 1, "very_high": 2, "near_lossless": 3}
+# Lossless: what each encoder can make bit for bit, best first. NVENC: H.264 and HEVC (not AV1), at 4:4:4 so the colour
+# of every pixel is kept too (4:2:0 halves it: coloured text measured 33 dB against the screen, 4:4:4 51 dB, the most
+# 8-bit YUV holds). Measured on an RTX 4070 at 1080p60: ~330 fps; game footage 610-620 Mb/s, desktop text 4-7 Mb/s.
+# The processor: x264 (High 4:4:4 Predictive), ~420 fps at 1080p. AMD's and Intel's encoders can't: Near lossless.
+# H.264 first: the same size as HEVC (610 against 620 Mb/s on a game) and far easier to play: 331 fps decoded on the
+# processor against 78 (NVIDIA's decoder: 149), and Direct3D's decoding takes neither at 4:4:4.
+LOSSLESS = {"nvenc": ("h264", "hevc"), "x264": ("h264",)}
+
+
+def lossless_codec(enc: "Encoder", codec: str) -> str | None:
+    """The format Lossless records in with this encoder: the one chosen if it can be lossless, else the best that
+    can; None when this encoder can't record lossless."""
+    can = [c for c in LOSSLESS.get(enc.key, ()) if c in enc.works]
+    if not can:
+        return None
+    return codec if codec in can else can[0]
+
+
+def for_quality(enc: "Encoder", codec: str, quality: str) -> tuple[str, str]:
+    """(format, quality) as a capture uses them: Lossless takes a format that can be lossless (AV1 can't: H.264), or
+    becomes Near lossless with an encoder that can't."""
+    if quality != "lossless":
+        return codec, quality
+    c = lossless_codec(enc, codec)
+    return (c, quality) if c else (codec, "near_lossless")
+
+
+def is_lossless(enc: "Encoder", codec: str, quality: str) -> bool:
+    return quality == "lossless" and codec in LOSSLESS.get(enc.key, ())
 _CQ = {
     "nvenc": {"h264": (25, 21, 18, 14), "hevc": (27, 23, 20, 16), "av1": (33, 29, 25, 20)},
     "amf": {"h264": (24, 20, 17, 13), "hevc": (26, 22, 19, 15), "av1": (120, 96, 80, 60)},
@@ -243,9 +273,19 @@ def _advanced(enc: Encoder, codec: str, a: list[str], adv: Advanced, q: int) -> 
 
 
 def _video_args(enc: Encoder, codec: str, quality: str, fps: int, ten_bit: bool, adv: Advanced) -> list[str]:
-    q = _CQ[enc.key][codec][_Q.get(quality, 1)]
     name = enc.codecs[codec]
     gop = str(max(1, int(round(fps * adv.key_s))))
+    if is_lossless(enc, codec, quality):
+        # bit for bit; Advanced encoding's bitrate, B-frames and speed don't apply. NVENC turns the captured RGB into
+        # 4:4:4 itself (rgb_mode); frames made on the processor come as 4:4:4 already (Engine: _sw_format).
+        if enc.key == "nvenc":
+            profile = "main10" if ten_bit else ("high444p" if codec == "h264" else "rext")
+            return ["-c:v", name, "-preset", "p4", "-tune", "lossless", "-rgb_mode", "yuv444", "-profile:v", profile,
+                    "-g", gop]
+        return ["-c:v", name, "-preset", "ultrafast", "-qp", "0", "-g", gop]
+    if quality == "lossless":
+        quality = "near_lossless"
+    q = _CQ[enc.key][codec][_Q.get(quality, 1)]
     if enc.key == "nvenc":
         a = ["-c:v", name, "-preset", "p4", "-tune", "hq", "-rc", "vbr", "-cq", str(q), "-b:v", "0", "-g", gop,
              "-bf", "2" if codec != "av1" else "0", "-spatial-aq", "1"]
@@ -303,4 +343,4 @@ def colour_filter(enc: Encoder) -> str:
 
 
 def summary(enc: Encoder, codec: str) -> str:
-    return f"{enc.name} · {CODEC_NAMES.get(codec, codec)}" + ("" if enc.gpu else " (uses the processor)")
+    return f"{enc.name} · {CODEC_NAMES.get(codec, codec)}"          # (the processor's name says so: "Processor (x264)")

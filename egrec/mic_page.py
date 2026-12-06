@@ -10,18 +10,19 @@ import time
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QFontMetrics, QLinearGradient, QPainter, QPainterPath, QPen
-from PySide6.QtWidgets import (QApplication, QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QProgressBar, QScrollArea,
+from PySide6.QtWidgets import (QApplication, QFrame, QGridLayout, QHBoxLayout, QLabel, QProgressBar, QScrollArea,
                                QSizePolicy, QVBoxLayout, QWidget)
 
 from . import audio, look
 from .chrome import BAND
 from . import eg_theme as theme
-from .widgets import Badge, LevelMeter, RoundAction, Segmented, accent_button, button, card
+from .widgets import Badge, Combo, LevelMeter, RoundAction, Segmented, accent_button, button, card
+from .i18n import tr, trn
 
 MODES = [
-    ("Shared", "What every app hears: Windows' format, with any sound effects Windows adds."),
-    ("Raw", "Shared, but without Windows' effects (noise suppression, echo cancelling, boost): what the microphone itself sends."),
-    ("Exclusive", "Hindsight alone uses the microphone, in its own format, bit for bit. Other apps can't hear it meanwhile."),
+    (tr("Shared"), tr("What every app hears: Windows' format, with any sound effects Windows adds.")),
+    (tr("Raw"), tr("Shared, but without Windows' effects (noise suppression, echo cancelling, boost): what the microphone itself sends.")),
+    (tr("Exclusive"), tr("Hindsight alone uses the microphone, in its own format, bit for bit. Other apps can't hear it meanwhile.")),
 ]
 QUIET, TALK = 3.0, 8.0
 GOOD, WARN, BAD, INFO = "good", "warn", "bad", "info"
@@ -72,7 +73,7 @@ class Spectrum(QWidget):
             y = self._y(v, r)
             p.setPen(QPen(k.line, 1))
             p.drawLine(QPointF(r.left(), y), QPointF(r.right(), y))
-            p.setPen(k.text3)
+            p.setPen(k.text2)                  # numbers to read: 4.5:1 at least
             p.drawText(QRectF(0, y - 7, 28, 14), int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter), str(v))
         fm = QFontMetrics(cap)
         last = -1e9
@@ -88,7 +89,7 @@ class Spectrum(QWidget):
             if left < last + 6:                                 # no label on top of another
                 continue
             last = left + w
-            p.setPen(k.text3)
+            p.setPen(k.text2)                  # numbers to read: 4.5:1 at least
             p.drawText(QRectF(left, r.bottom() + 4, w + 1, 14), int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), t)
         for i, (vals, role) in enumerate(self.curves):
             n = len(vals)
@@ -156,7 +157,7 @@ class TakeView(QWidget):
             return
         cap = theme.font("Caption")
         p.setFont(cap)
-        for (a, b), text, col in ((self.quiet, "Quiet", k.text3), (self.talk, "Talking", k.accent)):
+        for (a, b), text, col in ((self.quiet, tr("Quiet"), k.text3), (self.talk, tr("Talking"), k.accent)):
             xa, xb = a / self.seconds * r.width(), b / self.seconds * r.width()
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(theme.alpha(col, .10))
@@ -245,8 +246,8 @@ class Tile(QFrame):
 def fmt_text(fmt) -> str:
     """(rate, channels, bits, float, valid bits) in words: "48 kHz · 24-bit · mono"."""
     rate, ch, bits, flt, valid = fmt
-    b = "32-bit float" if flt else f"{valid or bits}-bit"
-    return f"{rate / 1000:g} kHz · {b} · " + {1: "mono", 2: "stereo"}.get(ch, f"{ch} channels")
+    b = tr("32-bit float") if flt else audio.bits_text(valid or bits)
+    return tr("{value:g} kHz · {bits} · {ch}", value=rate / 1000, bits=b, ch=audio.channels_text(ch))
 
 
 def edge(a: audio.Analysis) -> float:
@@ -269,49 +270,50 @@ def judge(a: audio.Analysis, channels: int, is_float: bool, own_bits: int) -> tu
     # how loud the voice is
     talk = a.talk_level
     if a.talk_share < 0.08 or talk <= -70:
-        tiles.append(("Talking level", "No voice", BAD, "Nothing louder than the quiet part was heard."))
-        advice.append("Check that this is the microphone you talk into, that it isn't muted, and that its gain isn't at "
-                      "zero. Then test again.")
+        tiles.append((tr("Talking level"), tr("No voice"), BAD, tr("Nothing louder than the quiet part was heard.")))
+        advice.append(tr("Check that this is the microphone you talk into, that it isn't muted, and that its gain isn't at "
+                      "zero. Then test again."))
         mark(BAD)
         no_voice = True
     else:
         no_voice = False
         if talk < -40:
-            role, note = BAD, "Much too quiet. Turn the microphone's gain up."
-            advice.append("Your voice is very quiet. Turn up the gain on the microphone (or in Windows' sound settings), or move closer.")
+            role, note = BAD, tr("Much too quiet. Turn the microphone's gain up.")
+            advice.append(tr("Your voice is very quiet. Turn up the gain on the microphone (or in Windows' sound settings), or move closer."))
         elif talk < -30:
-            role, note = WARN, "A little quiet: -30 to -12 is best."
-            advice.append("Your voice is a little quiet. Turn the gain up a bit, or move a little closer.")
+            role, note = WARN, tr("A little quiet: -30 to -12 is best.")
+            advice.append(tr("Your voice is a little quiet. Turn the gain up a bit, or move a little closer."))
         elif talk > -8:
-            role, note = WARN, "Very loud: little room before it clips."
-            advice.append("Your voice is very loud. Turn the gain down a little so loud moments don't clip.")
+            role, note = WARN, tr("Very loud: little room before it clips.")
+            advice.append(tr("Your voice is very loud. Turn the gain down a little so loud moments don't clip."))
         else:
-            role, note = GOOD, "Clear, with room to spare."
+            role, note = GOOD, tr("Clear, with room to spare.")
         mark(role)
-        tiles.append(("Talking level", f"{talk:.0f} dBFS", role, note))
+        tiles.append((tr("Talking level"), tr("{talk:.0f} dBFS", talk=talk), role, note))
     # the loudest moment
     tp = a.true_peak
     if a.clipped > 0 or tp > -0.3:
-        role, note = BAD, f"It clipped {a.clip_events} time{'s' if a.clip_events != 1 else ''}. That sounds harsh."
-        advice.append("The sound clipped (it went over the top). Turn the gain down until shouting stays below -3 dB.")
+        role, note = BAD, trn("It clipped {n} time. That sounds harsh.", "It clipped {n} times. That sounds harsh.",
+                                a.clip_events)
+        advice.append(tr("The sound clipped (it went over the top). Turn the gain down until shouting stays below -3 dB."))
     elif tp > -3:
-        role, note = WARN, "Close to the top. Shouting may clip."
+        role, note = WARN, tr("Close to the top. Shouting may clip.")
     else:
-        role, note = GOOD, "Room to spare before it clips."
+        role, note = GOOD, tr("Room to spare before it clips.")
     mark(role)
-    tiles.append(("Loudest moment", f"{tp:.1f} dBTP" if tp > -150 else "–", role, note))
+    tiles.append((tr("Loudest moment"), tr("{tp:.1f} dBTP", tp=tp) if tp > -150 else "–", role, note))
     # the background
     nf = a.noise
     if nf > -45:
-        role, note = BAD, "Loud background: fans, traffic, hiss."
-        advice.append("There's a lot of background sound. Move away from fans and computers, or have it taken out: "
-                      "Settings › Sound › Take background noise out.")
+        role, note = BAD, tr("Loud background: fans, traffic, hiss.")
+        advice.append(tr("There's a lot of background sound. Move away from fans and computers, or have it taken out: "
+                      "Settings › Sound › Take background noise out."))
     elif nf > -55:
-        role, note = WARN, "Some background sound."
+        role, note = WARN, tr("Some background sound.")
     else:
-        role, note = GOOD, "Quiet." if nf < -65 else "Quiet enough."
+        role, note = GOOD, tr("Quiet.") if nf < -65 else tr("Quiet enough.")
     mark(role)
-    tiles.append(("Background", f"{db(nf)} dBFS", role, note))
+    tiles.append((tr("Background"), tr("{db} dBFS", db=db(nf)), role, note))
     # voice over the background
     if not no_voice:
         snr = a.snr
@@ -319,74 +321,71 @@ def judge(a: audio.Analysis, channels: int, is_float: bool, own_bits: int) -> tu
         note = {GOOD: "Your voice stands well above the background.", WARN: "Your voice is clear, the background is heard.",
                 BAD: "The background is almost as loud as your voice."}[role]
         if role == BAD:
-            advice.append("Your voice is hardly louder than the background. Get closer to the microphone and make the room quieter.")
+            advice.append(tr("Your voice is hardly louder than the background. Get closer to the microphone and make the room quieter."))
         mark(role)
-        tiles.append(("Voice over background", f"{snr:.0f} dB", role, note))
+        tiles.append((tr("Voice over background"), tr("{snr:.0f} dB", snr=snr), role, note))
     # the brightest sound
     bw = edge(a)
     if bw > 0:
         if bw < 6000:
-            role, note = BAD, "Sounds like a phone."
-            advice.append(f"The sound stops at {bw / 1000:.1f} kHz, so it sounds like a phone call. Bluetooth headsets do this "
-                          "while their microphone is on; a wired or USB microphone sounds much better.")
+            role, note = BAD, tr("Sounds like a phone.")
+            advice.append(tr("The sound stops at {value:.1f} kHz, so it sounds like a phone call. Bluetooth headsets do this while their microphone is on; a wired or USB microphone sounds much better.", value=bw / 1000))
         elif bw < 13000:
-            role, note = WARN, "A little dull."
-            advice.append(f"The sound stops at {bw / 1000:.1f} kHz, so it sounds a little dull. Bluetooth headsets in call mode "
-                          "and some webcams do this; a wired or USB microphone sounds clearer.")
+            role, note = WARN, tr("A little dull.")
+            advice.append(tr("The sound stops at {value:.1f} kHz, so it sounds a little dull. Bluetooth headsets in call mode and some webcams do this; a wired or USB microphone sounds clearer.", value=bw / 1000))
         else:
-            role, note = GOOD, "Full and clear."
+            role, note = GOOD, tr("Full and clear.")
         mark(role)
-        tiles.append(("Highest sound", f"{bw / 1000:.1f} kHz", role, note))
+        tiles.append((tr("Highest sound"), tr("{value:.1f} kHz", value=bw / 1000), role, note))
     elif not no_voice:
-        tiles.append(("Highest sound", "Full range", GOOD, "Nothing cut off at the top."))
+        tiles.append((tr("Highest sound"), tr("Full range"), GOOD, tr("Nothing cut off at the top.")))
     # hum
     if a.hum_hz > 0 and a.hum_db > -70:
-        role, note = WARN, "A hum from the mains. Often a cable or a USB port."
-        advice.append(f"There's a {a.hum_hz:.0f} Hz hum. Try another USB port or cable, or keep the cable away from power leads.")
+        role, note = WARN, tr("A hum from the mains. Often a cable or a USB port.")
+        advice.append(tr("There's a {hum_hz:.0f} Hz hum. Try another USB port or cable, or keep the cable away from power leads.", hum_hz=a.hum_hz))
         mark(WARN)
-        tiles.append(("Hum", f"{a.hum_hz:.0f} Hz", role, note))
+        tiles.append((tr("Hum"), tr("{hum_hz:.0f} Hz", hum_hz=a.hum_hz), role, note))
     else:
-        tiles.append(("Hum", "None", GOOD, "No hum from the mains."))
+        tiles.append((tr("Hum"), tr("None"), GOOD, tr("No hum from the mains.")))
     # real detail
     bits = a.resolution
     if bits and own_bits:
         if bits > own_bits:
             role = INFO
-            note = (f"More than its own {own_bits} bits change: Windows adjusts the sound (volume or effects) on the way. "
-                    "Exclusive gets it untouched.")
+            note = (tr("More than its own {own_bits} bits change: Windows adjusts the sound (volume or effects) on the way. Exclusive gets it untouched.", own_bits=own_bits))
         elif bits < own_bits:
-            role, note = INFO, f"It says {own_bits}-bit, but only {bits} bits change."
+            role, note = INFO, tr("It says {own_bits}-bit, but only {bits} bits change.", own_bits=own_bits, bits=bits)
         else:
             role = GOOD
-            note = f"All of its {own_bits}-bit detail arrives, unchanged" + (" (as 32-bit float)." if is_float else ".")
-        tiles.append(("Real detail", f"{bits}-bit", role, note))
+            note = tr("All of its {own_bits}-bit detail arrives, unchanged", own_bits=own_bits) + (tr(" (as 32-bit float).") if is_float else ".")
+        tiles.append((tr("Real detail"), f"{bits}-bit", role, note))
     # sides
     if channels >= 2:
         l, r = a.talk_rms
         if l > -100 and r < l - 30:
-            tiles.append(("Left and right", "Left only", INFO, "Normal for many USB microphones."))
+            tiles.append((tr("Left and right"), tr("Left only"), INFO, tr("Normal for many USB microphones.")))
         elif r > -100 and l < r - 30:
-            tiles.append(("Left and right", "Right only", INFO, "Only the right side has sound."))
+            tiles.append((tr("Left and right"), tr("Right only"), INFO, tr("Only the right side has sound.")))
         else:
             off = abs(l - r)
             role = GOOD if off < 3 else WARN
-            tiles.append(("Left and right", f"{off:.1f} dB apart", role, "Even." if role == GOOD else "One side is louder."))
+            tiles.append((tr("Left and right"), tr("{off:.1f} dB apart", off=off), role, tr("Even.") if role == GOOD else tr("One side is louder.")))
             mark(role)
     else:
-        tiles.append(("Left and right", "Mono", GOOD, "One channel, as most microphones."))
+        tiles.append((tr("Left and right"), tr("Mono"), GOOD, tr("One channel, as most microphones.")))
     if abs(a.dc[0]) > 0.01 or abs(a.dc[1]) > 0.01:
-        advice.append("The signal sits off centre (DC offset). It's harmless when it's small, but it's often a sign of a "
-                      "cheap sound card.")
+        advice.append(tr("The signal sits off centre (DC offset). It's harmless when it's small, but it's often a sign of a "
+                      "cheap sound card."))
     if a.zeros > 0.02 and not no_voice:
-        advice.append("There were tiny gaps in the sound. Another app may be fighting for the microphone, or the USB port is busy.")
+        advice.append(tr("There were tiny gaps in the sound. Another app may be fighting for the microphone, or the USB port is busy."))
         mark(WARN)
 
     head = {GOOD: "Your microphone sounds good", WARN: "Your microphone works; a few things could be better",
             BAD: "Your microphone needs attention"}[worst]
     if no_voice:
-        head = "No voice was heard"
+        head = tr("No voice was heard")
     if not advice:
-        advice.append("Nothing to change. Your voice will sound clear in clips and calls.")
+        advice.append(tr("Nothing to change. Your voice will sound clear in clips and calls."))
     return head, worst, tiles, advice
 
 
@@ -430,9 +429,9 @@ class MicPage(QWidget):
         head = QHBoxLayout()
         titles = QVBoxLayout()
         titles.setSpacing(2)
-        titles.addWidget(theme.label("Microphone", "Title"))
-        titles.addWidget(theme.label("Hear how you sound, measured without loss, and record your voice exactly as the "
-                                     "microphone sends it.", "Body", "dim"))
+        titles.addWidget(theme.label(tr("Microphone"), "Title"))
+        titles.addWidget(theme.label(tr("Hear how you sound, measured without loss, and record your voice exactly as the "
+                                     "microphone sends it."), "Body", "dim"))
         head.addLayout(titles, 1)
         self.badge = Badge("", "dim")
         self.badge.hide()
@@ -455,19 +454,19 @@ class MicPage(QWidget):
         ic = QLabel()
         ic.setPixmap(theme.icon("mic", "accent").pixmap(20, 20))
         top.addWidget(ic)
-        top.addWidget(theme.label("Which microphone", "Subtitle"))
+        top.addWidget(theme.label(tr("Which microphone"), "Subtitle"))
         top.addStretch(1)
-        self.refresh_btn = theme.icon_button("refresh", "Look for microphones again", 14)
+        self.refresh_btn = theme.icon_button("refresh", tr("Look for microphones again"), 14)
         self.refresh_btn.clicked.connect(self._fill_devices)
         top.addWidget(self.refresh_btn)
         dl.addLayout(top)
-        self.device = QComboBox()
+        self.device = Combo()
         self.device.currentIndexChanged.connect(self._device_changed)
         dl.addWidget(self.device)
         self.format = theme.label("", "Caption", "dim")
         dl.addWidget(self.format)
         mrow = QHBoxLayout()
-        mrow.addWidget(theme.label("Listen", "Body", "dim"))
+        mrow.addWidget(theme.label(tr("Listen"), "Body", "dim"))
         self.mode = Segmented([m[0] for m in MODES], current=int(settings["mictest_mode"]))
         self.mode.setFixedWidth(330)
         self.mode.changed.connect(self._mode_changed)
@@ -490,7 +489,7 @@ class MicPage(QWidget):
         ic = QLabel()
         ic.setPixmap(theme.icon("test", "accent").pixmap(20, 20))
         top.addWidget(ic)
-        top.addWidget(theme.label("Microphone test", "Subtitle"))
+        top.addWidget(theme.label(tr("Microphone test"), "Subtitle"))
         top.addStretch(1)
         tl.addLayout(top)
         self.test_text = theme.label("", "Body", "dim")
@@ -530,22 +529,22 @@ class MicPage(QWidget):
         self.takeview = TakeView()
         self.takeview.seek.connect(self._play_from)
         rl.addWidget(self.takeview)
-        rl.addWidget(theme.label("Sound by pitch: your voice (orange) and the quiet part (grey)", "Caption", "dim"))
+        rl.addWidget(theme.label(tr("Sound by pitch: your voice (orange) and the quiet part (grey)"), "Caption", "dim"))
         self.take_spectrum = Spectrum(150)
         rl.addWidget(self.take_spectrum)
         self.result.hide()
         tl.addWidget(self.result)
         brow = QHBoxLayout()
         brow.setSpacing(8)
-        self.play_btn = button("Play", None, "play")
+        self.play_btn = button(tr("Play"), None, "play")
         self.play_btn.clicked.connect(self._toggle_play)
-        self.save_btn = button("Save as WAV", None, "save")
+        self.save_btn = button(tr("Save as WAV"), None, "save")
         self.save_btn.clicked.connect(self._save_take)
-        self.copy_btn = button("Copy report", "ghost", "copy")
+        self.copy_btn = button(tr("Copy report"), "ghost", "copy")
         self.copy_btn.clicked.connect(self._copy_report)
-        self.start_btn = accent_button("Start the test")
+        self.start_btn = accent_button(tr("Start the test"))
         self.start_btn.clicked.connect(self.start_test)
-        self.cancel_btn = button("Stop")
+        self.cancel_btn = button(tr("Stop"))
         self.cancel_btn.clicked.connect(self.cancel_test)
         for b in (self.play_btn, self.save_btn, self.copy_btn):
             brow.addWidget(b)
@@ -562,7 +561,7 @@ class MicPage(QWidget):
         lc, ll = card()
         lc.setFixedWidth(380)
         top = QHBoxLayout()
-        top.addWidget(theme.label("Live", "Subtitle"))
+        top.addWidget(theme.label(tr("Live"), "Subtitle"))
         top.addStretch(1)
         self.live_state = theme.label("", "Caption", "dim")
         top.addWidget(self.live_state)
@@ -570,9 +569,9 @@ class MicPage(QWidget):
         self.meter = LevelMeter(channels=2, show_scale=True)
         ll.addWidget(self.meter)
         nums = QHBoxLayout()
-        self.n_peak = self._num("Peak")
-        self.n_rms = self._num("Average")
-        self.n_lufs = self._num("Loudness")
+        self.n_peak = self._num(tr("Peak"))
+        self.n_rms = self._num(tr("Average"))
+        self.n_lufs = self._num(tr("Loudness"))
         for w in (self.n_peak, self.n_rms, self.n_lufs):
             nums.addWidget(w[0])
         ll.addLayout(nums)
@@ -584,7 +583,7 @@ class MicPage(QWidget):
         rc, rcl = card()
         rc.setFixedWidth(380)
         top = QHBoxLayout()
-        top.addWidget(theme.label("Record your voice", "Subtitle"))
+        top.addWidget(theme.label(tr("Record your voice"), "Subtitle"))
         top.addStretch(1)
         rcl.addLayout(top)
         row = QHBoxLayout()
@@ -597,17 +596,17 @@ class MicPage(QWidget):
         col.setSpacing(0)
         self.rec_time = QLabel("0:00")
         self.rec_time.setFont(look.tabular("Title"))
-        self.rec_info = theme.label("Lossless, in the microphone's own format.", "Caption", "dim")
+        self.rec_info = theme.label(tr("Lossless, in the microphone's own format."), "Caption", "dim")
         self.rec_info.setWordWrap(True)
         col.addWidget(self.rec_time)
         col.addWidget(self.rec_info)
         row.addLayout(col, 1)
         rcl.addLayout(row)
         frow = QHBoxLayout()
-        frow.addWidget(theme.label("Save as", "Body", "dim"))
-        self.rec_format = QComboBox()
-        self.rec_format.addItem("WAV (lossless, plays anywhere)", "wav")
-        self.rec_format.addItem("FLAC (lossless, about half the size)", "flac")
+        frow.addWidget(theme.label(tr("Save as"), "Body", "dim"))
+        self.rec_format = Combo()
+        self.rec_format.addItem(tr("WAV (lossless, plays anywhere)"), "wav")
+        self.rec_format.addItem(tr("FLAC (lossless, about half the size)"), "flac")
         self.rec_format.setCurrentIndex(1 if settings["micrec_format"] == "flac" else 0)
         self.rec_format.currentIndexChanged.connect(lambda i: settings.set("micrec_format", self.rec_format.itemData(i)))
         frow.addWidget(self.rec_format, 1)
@@ -638,15 +637,15 @@ class MicPage(QWidget):
         self.device.blockSignals(True)
         self.device.clear()
         for d in self.devices:
-            self.device.addItem(theme.icon("mic"), d.name + ("  (Windows' default)" if d.default else ""), d.id)
+            self.device.addItem(theme.icon("mic"), d.name + (tr("  (Windows' default)") if d.default else ""), d.id)
         idx = next((i for i, d in enumerate(self.devices) if d.id == want), 0)
         if self.devices:
             self.device.setCurrentIndex(idx)
         self.device.blockSignals(False)
         if not self.devices:
-            self.device.addItem("No microphone was found")
+            self.device.addItem(tr("No microphone was found"))
             self.device.setEnabled(False)
-            self._set_error("No microphone was found. Plug one in, then press the refresh button.")
+            self._set_error(tr("No microphone was found. Plug one in, then press the refresh button."))
         else:
             self.device.setEnabled(True)
         self._describe()
@@ -663,10 +662,9 @@ class MicPage(QWidget):
             self.format.setText("")
             return
         own = d.format_text
-        self.format.setText(f"Its own format: {own}  ·  Windows shares it as {d.mix_rate / 1000:g} kHz, "
-                            f"{'stereo' if d.mix_channels == 2 else 'mono' if d.mix_channels == 1 else str(d.mix_channels) + ' channels'}")
+        self.format.setText(tr("Its own format: {own}  ·  Windows shares it as {value:g} kHz, {ch}", own=own, value=d.mix_rate / 1000, ch=audio.channels_text(d.mix_channels)))
         raw_ok = d.raw_supported
-        self.mode.setToolTip("" if raw_ok else "This microphone has no raw stream; Raw will be the same as Shared.")
+        self.mode.setToolTip("" if raw_ok else tr("This microphone has no raw stream; Raw will be the same as Shared."))
 
     def _device_changed(self, i: int):
         d = self._current()
@@ -709,19 +707,19 @@ class MicPage(QWidget):
             got = self.cap.format_text
             how = {audio.SHARED: "shared", audio.RAW: "raw", audio.EXCLUSIVE: "exclusive"}.get(self.cap.mode, "")
             if mode == audio.RAW and not self.cap.raw_accepted:
-                how = "shared (no raw stream)"
+                how = tr("shared (no raw stream)")
             self.live_state.setText(f"{got} · {how}")
-            self.badge.setText("Listening")
+            self.badge.setText(tr("Listening"))
             self.badge.set_role("good")
             self.badge.show()
         except audio.CaptureError as e:
             self.cap = None
             msg = str(e)
             if mode == audio.EXCLUSIVE and "Another program" in msg:
-                msg += ". Instant replay, a call or another app may be using it; Shared and Raw still work."
+                msg += tr(". Instant replay, a call or another app may be using it; Shared and Raw still work.")
             self._set_error(msg)
             self.live_state.setText("")
-            self.badge.setText("Can't listen")
+            self.badge.setText(tr("Can't listen"))
             self.badge.set_role("bad")
             self.badge.show()
         self.meter.clear()
@@ -770,9 +768,9 @@ class MicPage(QWidget):
             rms = m.rms if ch > 1 else (m.rms[0], m.rms[0])
             self.meter.channels = 2 if ch > 1 else 1
             self.meter.set_levels(peak, rms, m.clips[0] + m.clips[1] > 0)
-            self.n_peak[1].setText(f"{db(max(peak))} dB")
-            self.n_rms[1].setText(f"{db(max(rms))} dB")
-            self.n_lufs[1].setText(f"{db(m.momentary)} LUFS" if m.momentary > -150 else "–")
+            self.n_peak[1].setText(tr("{db} dB", db=db(max(peak))))
+            self.n_rms[1].setText(tr("{db} dB", db=db(max(rms))))
+            self.n_lufs[1].setText(tr("{db} LUFS", db=db(m.momentary)) if m.momentary > -150 else "–")
             spec = cap.spectrum(160, 20.0, 20000.0, 4096)
             if spec:
                 self.live_spec.set_curves([(spec, "accent")], min(20000.0, cap.rate / 2))
@@ -782,11 +780,11 @@ class MicPage(QWidget):
             if self.state == "quiet":
                 self.step_bar.setValue(int(min(1.0, t / QUIET) * 1000))
                 left = max(0, math.ceil(QUIET - t))
-                self.test_text.setText(f"Measuring the room… {left}")
+                self.test_text.setText(tr("Measuring the room… {left}", left=left))
                 if t >= QUIET:
                     self.state = "talk"
-                    self.step.setText("Now talk as you normally do")
-                    self.test_text.setText("For example, count from one to twenty, or say what you'd say in a game.")
+                    self.step.setText(tr("Now talk as you normally do"))
+                    self.test_text.setText(tr("For example, count from one to twenty, or say what you'd say in a game."))
             else:
                 tt = t - QUIET
                 self.step_bar.setValue(int(min(1.0, tt / TALK) * 1000))
@@ -803,15 +801,14 @@ class MicPage(QWidget):
             elif self.takeview.pos is not None:
                 self.takeview.pos = None
                 self.takeview.update()
-                self.play_btn.setText("Play")
+                self.play_btn.setText(tr("Play"))
                 self.play_btn.setIcon(theme.icon("play"))
         if not self.isVisible() and self.state not in ("quiet", "talk") and self.rec is None:
             self._close()
 
     # ---------------------------------------------------------------- the test
     def _idle_text(self):
-        self.test_text.setText(f"About {int(QUIET + TALK)} seconds: first stay quiet so the room can be measured, then talk "
-                               "as you normally do. Nothing leaves your PC.")
+        self.test_text.setText(tr("About {number} seconds: first stay quiet so the room can be measured, then talk as you normally do. Nothing leaves your PC.", number=int(QUIET + TALK)))
 
     def start_test(self):
         audio.stop_playing()
@@ -829,7 +826,7 @@ class MicPage(QWidget):
         self.cancel_btn.show()
         self.state = "quiet"
         self._t0 = time.monotonic()
-        self.step.setText("Stay quiet")
+        self.step.setText(tr("Stay quiet"))
         self.step.show()
         self.step_bar.setValue(0)
         self.step_bar.show()
@@ -841,7 +838,7 @@ class MicPage(QWidget):
         self.raw = bytearray()
         self._end_steps()
         self._idle_text()
-        self.start_btn.setText("Start the test")
+        self.start_btn.setText(tr("Start the test"))
 
     def _end_steps(self):
         self.step.hide()
@@ -857,7 +854,7 @@ class MicPage(QWidget):
         self.raw += data
         self.state = "result"
         self._end_steps()
-        self.start_btn.setText("Test again")
+        self.start_btn.setText(tr("Test again"))
         fmt = (cap.rate, cap.channels, cap.bits, cap.is_float, cap.valid_bits)
         own = (self._current().valid_bits or self._current().bits) if self._current() else 0
         self._analyse(bytes(self.raw), fmt, own)
@@ -867,13 +864,13 @@ class MicPage(QWidget):
         raw, rate, ch, bits, valid, flt = audio.read_wav(path)
         self.raw = bytearray(raw)
         self.state = "result"
-        self.start_btn.setText("Test again")
+        self.start_btn.setText(tr("Test again"))
         self._analyse(raw, (rate, ch, bits, flt, valid), valid)
 
     def _analyse(self, raw: bytes, fmt, own_bits: int):
         self.take_fmt = fmt
         self.own_bits = own_bits
-        self.test_text.setText("Working it out…")
+        self.test_text.setText(tr("Working it out…"))
 
         def work():
             take = audio.Take(raw, fmt[0], fmt[1], fmt[2], fmt[3], fmt[4])
@@ -922,26 +919,24 @@ class MicPage(QWidget):
     def _make_report(self, head, tiles, advice) -> str:
         d = self._current()
         a = self.analysis
-        lines = [f"Hindsight microphone test — {time.strftime('%d %B %Y %H:%M')}",
-                 f"Microphone: {d.name if d else '?'}", f"Format: {fmt_text(self.take_fmt)}, "
-                 f"{MODES[self.mode.current][0].lower()}", "", head, ""]
+        lines = [tr("Hindsight microphone test — {strftime}", strftime=time.strftime('%d %B %Y %H:%M')),
+                 tr("Microphone: {value}", value=d.name if d else '?'), tr("Format: {fmt_text}, {lower}", fmt_text=fmt_text(self.take_fmt), lower=MODES[self.mode.current][0].lower()), "", head, ""]
         lines += [f"{n}: {v} — {note}" for n, v, _, note in tiles]
-        lines += ["", f"Loudness: {db(a.lufs)} LUFS · peak {db(a.peak)} dBFS · true peak {db(a.true_peak)} dBTP · "
-                      f"crest {a.crest:.1f} dB", ""]
+        lines += ["", tr("Loudness: {db} LUFS · peak {db2} dBFS · true peak {db3} dBTP · crest {crest:.1f} dB", db=db(a.lufs), db2=db(a.peak), db3=db(a.true_peak), crest=a.crest), ""]
         lines += [f"- {x}" for x in advice]
         return "\n".join(lines)
 
     def _toggle_play(self):
         if audio.play_position() >= 0:
             audio.stop_playing()
-            self.play_btn.setText("Play")
+            self.play_btn.setText(tr("Play"))
             self.play_btn.setIcon(theme.icon("play"))
         else:
             self._play_from(0.0)
 
     def _play_from(self, t: float):
         if self.take is not None and self.take.play(t):
-            self.play_btn.setText("Stop")
+            self.play_btn.setText(tr("Stop"))
             self.play_btn.setIcon(theme.icon("stop"))
             if not self._tick.isActive():
                 self._tick.start()
@@ -960,11 +955,11 @@ class MicPage(QWidget):
         w.write(bytes(self.raw))
         w.close()
         self.library.scan()
-        self.notify(f"Saved: {path.name}", "good", "Show", lambda: subprocess.Popen(["explorer", "/select,", str(path)]))
+        self.notify(tr("Saved: {name}", name=path.name), "good", tr("Show"), lambda: subprocess.Popen(["explorer", "/select,", str(path)]))
 
     def _copy_report(self):
         QApplication.clipboard().setText(self.report)
-        self.notify("The report is copied.", "good")
+        self.notify(tr("The report is copied."), "good")
 
     # ---------------------------------------------------------------- recording
     def toggle_record(self):
@@ -986,12 +981,12 @@ class MicPage(QWidget):
         try:
             self.rec = audio.WavWriter(self.rec_path, cap.rate, cap.channels, cap.bits, cap.valid_bits, cap.is_float)
         except OSError as e:
-            self.notify(f"The recording can't be started: {e}", "bad")
+            self.notify(tr("The recording can't be started: {e}", e=e), "bad")
             return
         self.rec_started = time.monotonic()
         self.rec_btn.set_kind("stop")
-        self.rec_btn.setToolTip("Stop recording")
-        self.rec_info.setText(f"Recording · {cap.format_text} · {MODES[self.mode.current][0].lower()}")
+        self.rec_btn.setToolTip(tr("Stop recording"))
+        self.rec_info.setText(tr("Recording · {format_text} · {lower}", format_text=cap.format_text, lower=MODES[self.mode.current][0].lower()))
         self.device.setEnabled(False)
         self.mode.setEnabled(False)
         self.start_btn.setEnabled(False)
@@ -1005,14 +1000,14 @@ class MicPage(QWidget):
         self.rec.close()
         self.rec = None
         self.rec_btn.set_kind("record")
-        self.rec_btn.setToolTip("Start recording")
+        self.rec_btn.setToolTip(tr("Start recording"))
         self.device.setEnabled(bool(self.devices))
         self.mode.setEnabled(True)
         self.start_btn.setEnabled(True)
         path = self.rec_path
         secs = time.monotonic() - self.rec_started
         self.rec_time.setText("0:00")
-        self.rec_info.setText("Lossless, in the microphone's own format.")
+        self.rec_info.setText(tr("Lossless, in the microphone's own format."))
         if secs < 0.5:
             try:
                 os.remove(path)
@@ -1024,7 +1019,7 @@ class MicPage(QWidget):
             return
         d = self._current()
         own = (d.valid_bits or d.bits) if d else 0
-        self.rec_info.setText("Making the FLAC and checking it against the recording…")
+        self.rec_info.setText(tr("Making the FLAC and checking it against the recording…"))
 
         def work():
             try:
@@ -1037,12 +1032,12 @@ class MicPage(QWidget):
     def _saved(self, path: str, kept_wav: bool = False):
         """A voice recording is done: say where it is (and why it stayed a WAV when FLAC was asked for)."""
         if self.rec is None:
-            self.rec_info.setText("Lossless, in the microphone's own format.")
+            self.rec_info.setText(tr("Lossless, in the microphone's own format."))
         self.library.scan()
-        text = f"Voice saved: {os.path.basename(path)}"
+        text = tr("Voice saved: {basename}", basename=os.path.basename(path))
         if kept_wav:
-            text += ". FLAC couldn't hold this recording bit for bit, so it stayed a WAV."
-        self.notify(text, "good", "Show", lambda: subprocess.Popen(["explorer", "/select,", os.path.normpath(path)]))
+            text += tr(". FLAC couldn't hold this recording bit for bit, so it stayed a WAV.")
+        self.notify(text, "good", tr("Show"), lambda: subprocess.Popen(["explorer", "/select,", os.path.normpath(path)]))
 
     def shutdown(self):
         self._quitting = True                   # a recording still running is kept as WAV: no waiting at quit

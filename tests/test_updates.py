@@ -88,12 +88,16 @@ def answer(assets):
             return sig_bytes
         raise AssertionError(url)
     updates._get = fake_get
-    return updates._ask()
+    got = updates._ask()
+    return (got.version, got.page, got.unsigned) if got else None
 
 
-setup = {"name": "Hindsight-Setup-1.2.0.exe", "size": 150_000_000, "digest": "sha256:" + "ab" * 32}
+setup = {"name": "Hindsight-Setup-1.2.0.exe", "size": 150_000_000, "digest": "sha256:" + "ab" * 32,
+         "browser_download_url": f"{updates.PAGE}/releases/download/v1.2.0/Hindsight-Setup-1.2.0.exe"}
 sig = {"name": "Hindsight-Setup-1.2.0.exe.sig", "browser_download_url": "sig"}
 check(answer([setup, sig]) == ("1.2.0", "https://example.invalid/r", ""), "a signed release is offered")
+check(updates._ask().url == setup["browser_download_url"] and updates._ask().size == 150_000_000,
+      "with its installer's address and signed size")
 check(answer([dict(setup, digest=None), sig])[2] == "", "a release without GitHub's digest is offered on size alone")
 check(answer([setup])[2] == "it has no signed installer", "a release without a .sig isn't offered")
 check(answer([sig])[2] == "it has no signed installer", "a release without the installer isn't offered")
@@ -101,6 +105,8 @@ check(answer([dict(setup, size=1), sig])[2] == "its installer isn't the one that
       "an installer of another size isn't offered")
 check(answer([dict(setup, digest="sha256:" + "cd" * 32), sig])[2] == "its installer isn't the one that was signed",
       "an installer with another SHA-256 isn't offered")
+check(answer([dict(setup, browser_download_url="https://example.invalid/x.exe"), sig])[2] ==
+      "its installer isn't on Hindsight's own page", "an installer somewhere else isn't offered")
 sig_bytes = json.dumps(dict(good, size=1)).encode()
 check(answer([setup, sig])[2] == "it isn't signed with Hindsight's release key", "a forged .sig isn't offered")
 sig_bytes = b"x" * (updates.MAX_SIG + 1)

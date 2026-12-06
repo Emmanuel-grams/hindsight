@@ -1,6 +1,7 @@
 """Instant replay in memory (Settings › Instant replay › Keep it in memory): FFmpeg writes each piece into a named pipe
 of Hindsight's own instead of a file, and the piece is kept in memory. Nothing of the replay is written to the disk
-until a clip is saved (its pieces are written then, joined, and deleted again).
+until a clip is saved (its pieces are written then, joined, and deleted again), except a recording's pieces: while
+one is made (to_disk), they go on the disk as usual, so a long recording keeps its start and a crash doesn't lose it.
 
 The segment muxer opens seg_000000.ts, seg_000001.ts… one after the other. Each is a pipe here, made before FFmpeg
 needs it: while one piece is read, the next one's pipe already waits. Its list (list.csv) names each piece as usual,
@@ -10,8 +11,10 @@ from __future__ import annotations
 import ctypes
 import os
 import threading
+
 from ctypes import wintypes
 from pathlib import Path
+from .i18n import tr
 
 BS = chr(92)
 PIPE_ACCESS_INBOUND = 1
@@ -43,11 +46,12 @@ class PieceServer(threading.Thread):
         self.folder, self.store, self.lock = folder, store, lock
         self.base = f"{BS}{BS}.{BS}pipe{BS}hindsight{BS}{os.getpid()}-{tag}"
         self.stop_flag = False
+        self.to_disk = False                            # a recording is being made: its pieces go on the disk
         self.n = 0
         self.failed = ""
         self._next = self._make(0)
         if self._next is None:
-            self.failed = f"Windows wouldn't make the pipe for the pieces (error {ctypes.get_last_error()})."
+            self.failed = tr("Windows wouldn't make the pipe for the pieces (error {code}).", code=ctypes.get_last_error())
 
     @property
     def pattern(self) -> str:
@@ -73,9 +77,18 @@ class PieceServer(threading.Thread):
                 parts.append(buf.raw[:got.value])
             _k.CloseHandle(h)
             data = b"".join(parts)
+            key = str(self.folder / f"seg_{self.n:06d}.ts")
+            if data and self.to_disk:
+                try:                                    # whole or not at all: the list may name it any moment
+                    with open(key + ".part", "wb") as fh:
+                        fh.write(data)
+                    os.replace(key + ".part", key)
+                    data = b""
+                except OSError:
+                    pass                                # (kept in memory then)
             if data:
                 with self.lock:
-                    self.store[str(self.folder / f"seg_{self.n:06d}.ts")] = data
+                    self.store[key] = data
             self.n += 1
             h = self._next
         if h is not None:

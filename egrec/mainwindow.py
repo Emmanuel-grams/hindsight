@@ -28,13 +28,15 @@ from .hotkeys import Bindings, Hotkeys
 from .pip import PipWindow, leave_out_of_capture
 from .preview import Preview
 from .widgets import Rail, Segmented, Toast, ms
+from .i18n import tr, trn
 
-PAGES = [("record", "Capture", "Capture"), ("clips", "Clips", "Clips"), ("mic", "Microphone", "Microphone")]
-BOTTOM = [("folder", "folder", "Open the folder with your clips"), ("settings", "settings", "Settings")]
+PAGES = [("record", tr("Capture"), tr("Capture")), ("clips", tr("Clips"), tr("Clips")), ("mic", tr("Microphone"), tr("Microphone"))]
+BOTTOM = [("folder", "folder", tr("Open the folder with your clips")), ("settings", "settings", tr("Settings"))]
 HOTKEYS = {"save": "hotkey_save", "save_30": "hotkey_save_30", "save_120": "hotkey_save_120",
            "record": "hotkey_record", "record_sound": "hotkey_record_sound",
            "replay": "hotkey_replay", "marker": "hotkey_marker",
-           "screenshot": "hotkey_screenshot", "pip": "hotkey_pip", "pause": "hotkey_pause", "mute": "hotkey_mute"}
+           "screenshot": "hotkey_screenshot", "pip": "hotkey_pip", "pause": "hotkey_pause", "mute": "hotkey_mute",
+           "panel": "hotkey_panel", "fps": "hotkey_fps"}
 INTERACTIVE = (QAbstractButton, QComboBox, QLineEdit, QAbstractSlider, QAbstractSpinBox, QAbstractItemView, QTextEdit,
                Segmented)
 
@@ -99,26 +101,26 @@ class StatusBar(QWidget):
         if e.recording:
             t = int(e.recorded_seconds())
             self.dot.set_role("warn" if e.paused else "bad")
-            text = f"{'Paused' if e.paused else 'Recording'}  {t // 3600}:{t // 60 % 60:02d}:{t % 60:02d}"
+            text = f"{tr('Paused') if e.paused else tr('Recording')}  {t // 3600}:{t // 60 % 60:02d}:{t % 60:02d}"
             if e.replay_active:
-                text += "  ·  Instant replay on"
+                text += tr("  ·  Instant replay on")
         elif e.busy_text:
             self.dot.set_role("warn")
             text = e.busy_text
         elif e.replay_starting:
             self.dot.set_role("warn")
             secs = int(e.buffered_seconds())
-            text = f"Instant replay starting again  ·  {secs // 60}:{secs % 60:02d} kept" if secs else                 "Starting instant replay…"
+            text = tr("Instant replay starting again  ·  {value}:{value2:02d} kept", value=secs // 60, value2=secs % 60) if secs else                 tr("Starting instant replay…")
         elif e.replay_active:
             self.dot.set_role("good")
             secs = int(e.buffered_seconds())
-            text = f"Instant replay on  ·  {secs // 60}:{secs % 60:02d} kept"
+            text = tr("Instant replay on  ·  {value}:{value2:02d} kept", value=secs // 60, value2=secs % 60)
         elif not e.ready:
             self.dot.set_role("dim")
-            text = "Getting ready…"
+            text = tr("Getting ready…")
         else:
             self.dot.set_role("dim")
-            text = "Ready"
+            text = tr("Ready")
         self.state.setText(text)
         self.encoder.setText(e.encoder_summary())
         live = e.recording or e.replay_active or e.replay_starting or bool(e.busy_text) or not e.ready
@@ -133,7 +135,7 @@ class StatusBar(QWidget):
             try:
                 free = shutil.disk_usage(folder).free
                 drive = os.path.splitdrive(str(folder))[0] or str(folder)
-                self.space.setText(f"{size_text(free)} free on {drive}")
+                self.space.setText(tr("{size_text} free on {drive}", size_text=size_text(free), drive=drive))
             except OSError:
                 self.space.setText("")
 
@@ -153,7 +155,7 @@ class MainWindow(QWidget):
         self.s, self.engine, self.library = settings, engine, library
         self.tray = tray
         self.setObjectName("main")
-        self.setWindowTitle("Hindsight")
+        self.setWindowTitle(tr("Hindsight"))
         self.setWindowIcon(look.app_icon())
         self.setMinimumSize(980, 640)
         self.resize(1260, 820)
@@ -203,19 +205,30 @@ class MainWindow(QWidget):
         self.rail.extra.connect(self._extra)
         self.capture.showClips.connect(lambda: self.go(1))
         self.capture.openClip.connect(self.open_clip)
+        self.capture.latestMenu.connect(self.clips.menu_for_path)
+        self.capture.hidden_paths = lambda: set(self.clips.pending)
+        self.clips.pendingChanged.connect(self.capture.fill_latest)
+        self.clips.goOpen.connect(self.open_clip)
+        self.clips.editor.fullScreenWanted.connect(self.set_picture_only)
+        self._before_full = None
         self.capture.showSettings.connect(self.show_settings)
         engine.notice.connect(self._notice)
         self.pads.action.connect(self._pad)
         engine.saved.connect(lambda path, kind: library.add(path))
         engine.saved.connect(self._announce)
+        self.settings_page.library = library
         self.note = None
+        self.panel = None                       # the panel over the game (Alt+F11), made when first opened
+        from .fps import FpsCounter
+        self.fps = FpsCounter(settings)
         settings.changed.connect(self._setting_changed)
         # clips and recordings kept under the size and time chosen in Settings › Files; and a newer version, if asked
         from .storage import Keeper
         self.keeper = Keeper(settings, library, self.notify,
                              lambda: {*self.clips.pending, self.clips.editor.item.path if self.clips.editor.item else ""})
         from . import updates
-        QTimer.singleShot(8000, lambda: updates.daily(settings, self.notify))
+        self.updater = updates.updater = updates.Updater(settings, self.notify)
+        QTimer.singleShot(8000, lambda: updates.daily(settings))
 
         self.page_keys = Bindings(settings, self, {"key_page_capture": lambda: self.go(0), "key_page_clips": lambda: self.go(1),
                                                    "key_page_mic": lambda: self.go(2),
@@ -227,10 +240,12 @@ class MainWindow(QWidget):
 
     # ---------------------------------------------------------------- pages
     def go(self, i: int):
+        self.clips.editor.set_full(False)
         self.rail.set_current(i)
         self._show_page(self.stack.widget(i))
 
     def show_settings(self, section: str = ""):
+        self.clips.editor.set_full(False)
         self.rail.choose_bottom("settings")
         self._show_page(self.settings_page)
         if hasattr(self.settings_page, "show_section") and section:
@@ -287,7 +302,7 @@ class MainWindow(QWidget):
     # ---------------------------------------------------------------- messages
     def _notice(self, text: str, kind: str, path: str):
         if path:
-            self.toast.show_message(text, kind, "Show", lambda: self.open_clip(path))
+            self.toast.show_message(text, kind, tr("Show"), lambda: self.open_clip(path))
         else:
             self.toast.show_message(text, kind)
 
@@ -298,7 +313,7 @@ class MainWindow(QWidget):
             overlay.play_chime()
         if not self.s["notify_overlay"] or (self.isVisible() and self.isActiveWindow()):
             return
-        detail = {"clip": "In Clips", "recording": "In Recordings", "screenshot": "In Screenshots"}.get(kind, "")
+        detail = {"clip": tr("In Clips"), "recording": tr("In Recordings"), "screenshot": tr("In Screenshots")}.get(kind, "")
         try:
             secs = float(json.loads(open(path + ".json", encoding="utf-8").read()).get("duration", 0))
             if secs > 0:
@@ -314,7 +329,17 @@ class MainWindow(QWidget):
         if self.toast is not None:
             self.toast.show_message(text, kind, action, callback)
 
+    def toggle_panel(self):
+        if self.panel is None:
+            from .gamepanel import GamePanel
+            self.panel = GamePanel(self)
+        self.panel.toggle()
+
     def shutdown(self):
+        self.fps.shutdown()
+        if self.panel is not None:
+            self.panel.close_panel(False)
+            self.panel.close()
         if self.pip is not None:
             self.pip.close()
         self.preview.shutdown()
@@ -343,16 +368,16 @@ class MainWindow(QWidget):
         failed = self.hotkeys.set({name: self.s[key] for name, key in HOTKEYS.items()})
         if failed and not self.settings_page.isVisible():      # on the settings page it's said beside the keys
             keys = ", ".join(failed)
-            one = len(failed) == 1
-            self.notify(f"{keys} {'is' if one else 'are'} already used by another program, so {'it' if one else 'they'}"
-                        f" won't work here. Choose other keys in Settings.", "warn", "Settings",
+            self.notify(trn("{keys} is already used by another program, so it won't work here. Choose other keys in Settings.",
+                            "{keys} are already used by another program, so they won't work here. Choose other keys in Settings.",
+                            len(failed), keys=keys), "warn", tr("Settings"),
                         lambda: self.show_settings("keys"))
 
     def _rail_tips(self):
         """The rail's tooltips, with the keys chosen in Settings."""
         keys = ("key_page_capture", "key_page_clips", "key_page_mic")
         self.rail.pages = [(g, t, theme.tip(t, hotkeys.tip(self.s, k))) for (g, t, _), k in zip(PAGES, keys)]
-        self.rail.bottom = [BOTTOM[0], ("settings", "settings", theme.tip("Settings", hotkeys.tip(self.s, "key_settings")))]
+        self.rail.bottom = [BOTTOM[0], ("settings", "settings", theme.tip(tr("Settings"), hotkeys.tip(self.s, "key_settings")))]
 
     def _keys_listening(self, on: bool):
         """A key field in Settings waits for keys: let the keys that work everywhere go meanwhile, so they reach it."""
@@ -392,7 +417,11 @@ class MainWindow(QWidget):
         elif name == "mute":
             e.toggle_mute()
             self._note("mic_off" if self.s["mic_muted"] else "mic_on",
-                       "Silence on its track" if self.s["mic_muted"] else "")
+                       tr("Silence on its track") if self.s["mic_muted"] else "")
+        elif name == "panel":
+            self.toggle_panel()
+        elif name == "fps":
+            self.s.set("fps_counter", not self.s["fps_counter"])
 
     def _pad(self, setting: str):
         """A controller's buttons for one of the keys that work everywhere."""
@@ -476,6 +505,30 @@ class MainWindow(QWidget):
         if self.toast.isVisible():
             self.toast.place()
 
+    def set_picture_only(self, on: bool):
+        """The clip editor's full screen: the window covers its screen with the picture alone (no rail, status bar or
+        window buttons), then goes back to the size and place it had."""
+        if on:
+            if self._before_full is None:
+                self._before_full = (self.isMaximized(), self.geometry(),
+                                     [(w, w.isVisible()) for w in (self.rail, self.status)])
+                for w, _ in self._before_full[2]:
+                    w.hide()
+            self.showFullScreen()
+            return
+        if self._before_full is None:
+            return
+        maxed, geometry, shown = self._before_full
+        self._before_full = None
+        for w, was in shown:
+            w.setVisible(was)
+        if maxed:
+            self.showMaximized()
+        else:
+            self.showNormal()
+            if self.geometry() != geometry:
+                self.setGeometry(geometry)
+
     def _restore_geometry(self):
         g = self.s["geometry"]
         if g:
@@ -485,6 +538,7 @@ class MainWindow(QWidget):
                 pass
 
     def closeEvent(self, e):
+        self.clips.editor.set_full(False)
         self.s.set("geometry", bytes(self.saveGeometry().toHex()).decode("ascii"))
         if self.s["close_to_tray"] and self.tray is not None and self.tray.isVisible() and not getattr(self, "_quitting", False):
             e.ignore()
@@ -492,9 +546,9 @@ class MainWindow(QWidget):
             if not self._told_tray:
                 self._told_tray = True
                 busy = self.engine.replay_active or self.engine.recording
-                self.tray.showMessage("Hindsight is still running",
-                                      ("Instant replay keeps going. " if busy else "") +
-                                      "Open it again from the notification area, or quit it there.",
+                self.tray.showMessage(tr("Hindsight is still running"),
+                                      (tr("Instant replay keeps going. ") if busy else "") +
+                                      tr("Open it again from the notification area, or quit it there."),
                                       self.windowIcon(), 4000)
             return
         e.accept()

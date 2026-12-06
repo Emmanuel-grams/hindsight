@@ -1548,3 +1548,7 @@ API void egc_watch_sessions(int on) {
 }
 
 API LONG egc_sessions_seen(void) { return g_sessions_seen; }
+
+/* ------------------------------------------------------------------ filters on a source (egfx.h) */
+
+#include "egfx.h"

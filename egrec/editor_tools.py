@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (QDialog, QDialogButtonBox, QHBoxLayout, QLabel, Q
 
 from . import eg_theme as theme
 from .widgets import button
+from .i18n import tr
 
 
 def hatch(p: QPainter, r: QRectF, color: QColor, step: float = 7.0):
@@ -34,7 +35,7 @@ class TrackShape(QWidget):
         self.setFixedHeight(22)
         self.setMinimumWidth(80)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setToolTip(f"{title} over the whole clip: click to go there")
+        self.setToolTip(tr("{title} over the whole clip: click to go there", title=title))
         self.peaks: list[float] = []            # 0…1 every step
         self.step = 0.05
         self.duration = 0.0
@@ -214,27 +215,26 @@ class OffsetDialog(QDialog):
 
     def __init__(self, parent, title: str, seconds: float, toggle=None):
         super().__init__(parent)
-        self.setWindowTitle(f"Move {title} in time")
+        self.setWindowTitle(tr("Move {title} in time", title=title))
         self.setModal(True)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(20, 18, 20, 16)
         lay.setSpacing(12)
-        text = theme.label(f"If {title} is heard before or after the picture (a Bluetooth headset is often late), move "
-                           "it until they match. You hear it as you move it.", "Body", "dim")
+        text = theme.label(tr("If {title} is heard before or after the picture (a Bluetooth headset is often late), move it until they match. You hear it as you move it.", title=title), "Body", "dim")
         text.setWordWrap(True)
         text.setMaximumWidth(380)
         lay.addWidget(text)
         row = QHBoxLayout()
         row.setSpacing(10)
-        row.addWidget(theme.label("Earlier", "Caption", "dim"))
+        row.addWidget(theme.label(tr("Earlier"), "Caption", "dim"))
         self.slider = QSlider(Qt.Orientation.Horizontal)
         self.slider.setRange(-1000, 1000)
         self.slider.setSingleStep(10)
         self.slider.setPageStep(50)
         self.slider.setValue(int(round(seconds * 1000)))
-        self.slider.setAccessibleName("Move in time, in milliseconds")
+        self.slider.setAccessibleName(tr("Move in time, in milliseconds"))
         row.addWidget(self.slider, 1)
-        row.addWidget(theme.label("Later", "Caption", "dim"))
+        row.addWidget(theme.label(tr("Later"), "Caption", "dim"))
         lay.addLayout(row)
         srow = QHBoxLayout()
         self.spin = QSpinBox()
@@ -242,22 +242,22 @@ class OffsetDialog(QDialog):
         self.spin.setSingleStep(10)
         self.spin.setSuffix(" ms")
         self.spin.setValue(self.slider.value())
-        self.spin.setAccessibleName("Milliseconds: less than 0 is earlier")
+        self.spin.setAccessibleName(tr("Milliseconds: less than 0 is earlier"))
         self.what = QLabel("")
         self.what.setProperty("role", "dim")
         srow.addWidget(self.spin)
         srow.addWidget(self.what, 1)
         if toggle is not None:                  # play the clip from here, to hear the difference
-            self.play_btn = button("Play or pause", "ghost", "play")
-            self.play_btn.setToolTip("Play or pause the clip, to hear it as it's moved")
+            self.play_btn = button(tr("Play or pause"), "ghost", "play")
+            self.play_btn.setToolTip(tr("Play or pause the clip, to hear it as it's moved"))
             self.play_btn.clicked.connect(toggle)
             srow.addWidget(self.play_btn)
         lay.addLayout(srow)
         box = QDialogButtonBox()
-        self.reset_btn = box.addButton("As recorded", QDialogButtonBox.ButtonRole.ResetRole)
-        ok = box.addButton("Done", QDialogButtonBox.ButtonRole.AcceptRole)
+        self.reset_btn = box.addButton(tr("As recorded"), QDialogButtonBox.ButtonRole.ResetRole)
+        ok = box.addButton(tr("Done"), QDialogButtonBox.ButtonRole.AcceptRole)
         ok.setDefault(True)
-        box.addButton("Cancel", QDialogButtonBox.ButtonRole.RejectRole)
+        box.addButton(tr("Cancel"), QDialogButtonBox.ButtonRole.RejectRole)
         box.accepted.connect(self.accept)
         box.rejected.connect(self.reject)
         self.reset_btn.clicked.connect(lambda: self.slider.setValue(0))
@@ -269,7 +269,7 @@ class OffsetDialog(QDialog):
     def _slid(self, v: int):
         if self.spin.value() != v:
             self.spin.setValue(v)
-        self.what.setText("as recorded" if v == 0 else f"{abs(v)} ms {'later' if v > 0 else 'earlier'}")
+        self.what.setText(tr("as recorded") if v == 0 else f"{abs(v)} ms {'later' if v > 0 else 'earlier'}")
         self.moved.emit(v / 1000)
 
     @property

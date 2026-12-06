@@ -13,25 +13,26 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, Signal
 
-from . import children, edits, encoders, paths
+from . import children, edits, encoders, i18n, paths
+from .i18n import tr
 
 PRESETS = {
-    "copy": ("Same quality", "No new encoding, so it's instant. Starts on the nearest second before."),
-    "high": ("High quality", "Cut to the exact frame and encoded again on the graphics card."),
-    "share": ("For sharing", "Small enough for where it's going, and plays everywhere."),
-    "gif": ("GIF", "A moving picture without sound, for chats and pages that take no video."),
-    "audio": ("Sound only", "What you hear, one track, or each track in a file of its own: MP3, M4A, WAV or FLAC."),
+    "copy": (tr("Same quality"), tr("No new encoding, so it's instant. Starts on the nearest second before.")),
+    "high": (tr("High quality"), tr("Cut to the exact frame and encoded again on the graphics card.")),
+    "share": (tr("For sharing"), tr("Small enough for where it's going, and plays everywhere.")),
+    "gif": (tr("GIF"), tr("A moving picture without sound, for chats and pages that take no video.")),
+    "audio": (tr("Sound only"), tr("What you hear, one track, or each track in a file of its own: MP3, M4A, WAV or FLAC.")),
 }
-AUDIO_FORMATS = [("mp3", "MP3"), ("m4a", "M4A (AAC)"), ("wav", "WAV"), ("flac", "FLAC")]
-AUDIO_NOTES = {"mp3": "MP3 plays everywhere (about 190 kbit/s).",
-               "m4a": "M4A keeps a single track exactly as it was recorded, with no new encoding.",
-               "wav": "WAV isn't compressed: about 10 MB a minute, and every editor opens it.",
-               "flac": "FLAC loses nothing and is about half the size of WAV."}
-SOUND = {"all": "Every track", "mix": "PC sound and microphone together", "system": "PC sound only",
-         "mic": "Microphone only", "none": "No sound"}
-SPEEDS = [(0.25, "0.25× (slow motion)"), (0.5, "0.5× (slow motion)"), (1.0, "Normal speed"), (2.0, "2× (faster)")]
-GIF_WIDTHS = [(320, "320 px wide"), (480, "480 px wide"), (640, "640 px wide")]
-GIF_FPS = [(10, "10 fps"), (15, "15 fps"), (20, "20 fps"), (25, "25 fps")]
+AUDIO_FORMATS = [("mp3", tr("MP3")), ("m4a", tr("M4A (AAC)")), ("wav", tr("WAV")), ("flac", tr("FLAC"))]
+AUDIO_NOTES = {"mp3": tr("MP3 plays everywhere (about 190 kbit/s)."),
+               "m4a": tr("M4A keeps a single track exactly as it was recorded, with no new encoding."),
+               "wav": tr("WAV isn't compressed: about 10 MB a minute, and every editor opens it."),
+               "flac": tr("FLAC loses nothing and is about half the size of WAV.")}
+SOUND = {"all": tr("Every track"), "mix": tr("PC sound and microphone together"), "system": tr("PC sound only"),
+         "mic": tr("Microphone only"), "none": tr("No sound")}
+SPEEDS = [(0.25, tr("0.25× (slow motion)")), (0.5, tr("0.5× (slow motion)")), (1.0, tr("Normal speed")), (2.0, tr("2× (faster)"))]
+GIF_WIDTHS = [(320, tr("320 px wide")), (480, tr("480 px wide")), (640, tr("640 px wide"))]
+GIF_FPS = [(10, tr("10 fps")), (15, tr("15 fps")), (20, tr("20 fps")), (25, tr("25 fps"))]
 
 
 @dataclass(frozen=True)
@@ -51,20 +52,20 @@ class Target:
 # video lengths. YouTube and the upright sites have no limit worth meeting: their recommended upload quality instead.
 TARGETS = [
     Target("discord", "Discord", "Discord", 20, 0, 60, 0, False,
-           "Under 20 MB, what Discord takes without Nitro."),
-    Target("nitro_basic", "Discord with Nitro Basic", "Discord", 50, 0, 60, 0, False, "Under 50 MB."),
-    Target("nitro", "Discord with Nitro", "Discord", 500, 0, 60, 0, False, "Under 500 MB."),
-    Target("whatsapp", "WhatsApp", "WhatsApp", 100, 720, 30, 0, False,
-           "720p at 30 frames a second, under 100 MB: WhatsApp makes bigger videos smaller anyway."),
-    Target("email", "Email", "email", 18, 1080, 30, 0, False,
-           "Under 18 MB, so it fits a 25 MB mail once it's attached."),
+           tr("Under 20 MB, what Discord takes without Nitro.")),
+    Target("nitro_basic", tr("Discord with Nitro Basic"), tr("Discord"), 50, 0, 60, 0, False, tr("Under 50 MB.")),
+    Target("nitro", tr("Discord with Nitro"), tr("Discord"), 500, 0, 60, 0, False, tr("Under 500 MB.")),
+    Target("whatsapp", tr("WhatsApp"), tr("WhatsApp"), 100, 720, 30, 0, False,
+           tr("720p at 30 frames a second, under 100 MB: WhatsApp makes bigger videos smaller anyway.")),
+    Target("email", tr("Email"), "email", 18, 1080, 30, 0, False,
+           tr("Under 18 MB, so it fits a 25 MB mail once it's attached.")),
     Target("x", "X", "X", 512, 1080, 60, 140, False,
-           "1080p, under 512 MB. Without Premium, X takes up to 2:20."),
-    Target("youtube", "YouTube", "YouTube", 0, 0, 0, 0, False,
-           "The quality YouTube recommends for uploads, at the clip's own size."),
-    Target("vertical", "TikTok, Shorts and Reels", "upright", 0, 1080, 60, 0, True,
-           "Upright 1080 × 1920, in the quality those sites recommend."),
-    Target("custom", "Another size", "", -1, 0, 60, 0, False, "Under the size you choose."),
+           tr("1080p, under 512 MB. Without Premium, X takes up to 2:20.")),
+    Target("youtube", tr("YouTube"), tr("YouTube"), 0, 0, 0, 0, False,
+           tr("The quality YouTube recommends for uploads, at the clip's own size.")),
+    Target("vertical", tr("TikTok, Shorts and Reels"), "upright", 0, 1080, 60, 0, True,
+           tr("Upright 1080 × 1920, in the quality those sites recommend.")),
+    Target("custom", tr("Another size"), "", -1, 0, 60, 0, False, tr("Under the size you choose.")),
 ]
 TARGET = {t.key: t for t in TARGETS}
 
@@ -235,7 +236,12 @@ def _chosen(job: Job) -> tuple[str, list[tuple[int, float]]]:
     return ("one", parts) if len(parts) == 1 and abs(parts[0][1] - 1.0) < 1e-6 else ("mix", parts)
 
 
-def mix_name(titles: list[str], parts: list[tuple[int, float]]) -> str:
+def mix_name(titles: list[str], parts: list[tuple[int, float]], shown: bool = False) -> str:
+    """The tracks mixed, in words: in the saved file in English (as its tracks are named), `shown` in the user's."""
+    if shown:
+        names = [i18n.name(titles[i]) + (tr(" at {percent} %", percent=round(g * 100)) if abs(g - 1.0) > 0.005 else "")
+                 for i, g in parts]
+        return names[0] if len(names) == 1 else ", ".join(names[:-1]) + tr(" and ") + names[-1]
     names = [titles[i] + (f" at {round(g * 100)} %" if abs(g - 1.0) > 0.005 else "") for i, g in parts]
     return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
 
@@ -325,33 +331,78 @@ def _outputs(job: Job, first_only: bool) -> tuple[str, list[tuple[list[tuple[int
     return "mix", [(parts, mix_name(titles, parts) if titles else "Sound")]
 
 
-def _sound(g: _Graph, job: Job, ain: str, base: float, rel: list[tuple[float, float]], first_only: bool,
-           music_in: str | None, video: str | None) -> tuple[str | None, str, list[tuple[str, str]]]:
-    """The sound (and the picture's parts) from input ain, which starts at the clip's time base: each track's own
-    changes, the parts kept (rel, in the input's time) joined, then mixed as chosen. Returns (the picture's pad after
-    the parts, the kind, [(pad, title)])."""
+def ordered(parts: list[tuple[float, float]]) -> bool:
+    """The parts in the recording's own order, none over another."""
+    return all(parts[i][1] <= parts[i + 1][0] + 1e-3 for i in range(len(parts) - 1))
+
+
+def piece_inputs(job: Job, parts: list[tuple[float, float]], first: int) -> tuple[list[str], list[tuple]]:
+    """The recording as FFmpeg inputs for these parts, numbered from first: (arguments, [(input, the clip's time at
+    its start, the part's start and end in its time)]). Parts in the recording's order are taken in turn from one
+    input; parts in another order (moved, or a piece used twice) get an input each, so none waits in memory while an
+    earlier one is saved. Those inputs start a little early and end a little late, for a track moved in time."""
+    if not parts:
+        return [], []
+    if ordered(parts):
+        s, e = parts[0][0], parts[-1][1]
+        return (["-ss", f"{s:.3f}", "-t", f"{max(0.05, e - s):.3f}", "-i", job.source],
+                [(str(first), s, a - s, b - s) for a, b in parts])
+    pad = 0.5 + max([abs(f.offset) for f in job.edit.fx.values()] + [0.0])
+    args, ins = [], []
+    for j, (a, b) in enumerate(parts):
+        s = max(0.0, a - pad)
+        args += ["-ss", f"{s:.3f}", "-t", f"{b + pad - s:.3f}", "-i", job.source]
+        ins.append((str(first + j), s, a - s, b - s))
+    return args, ins
+
+
+def _sound(g: _Graph, job: Job, ins: list[tuple], first_only: bool, music_in: str | None,
+           video: bool) -> tuple[str | None, str, list[tuple[str, str]]]:
+    """The sound (and the picture's parts) from the inputs piece_inputs made: each track's own changes, the parts
+    joined in order, then mixed as chosen. Returns (the picture's pad after the parts, the kind, [(pad, title)])."""
     kind, outs = _outputs(job, first_only)
     uses: dict[int, int] = {}
     for mix, _ in outs:
         for i, _g in mix:
             uses[i] = uses.get(i, 0) + 1
-    labels = {i: g.chain(f"[{ain}:a:{i}]", edits.track_chain(job.edit.fx.get(i), base), "t") for i in sorted(uses)}
-    whole = len(rel) == 1 and rel[0][0] < 0.0005
-    if not whole and (labels or video):
-        k = len(rel)
-        order = sorted(labels)
-        vs = g.split(video, k, audio=False) if video else []
-        per = {i: g.split(labels[i], k) for i in order}
+    order = sorted(uses)
+    fx = lambda i, base: edits.track_chain(job.edit.fx.get(i), base)     # noqa: E731
+    vpad = None
+    if len({x[0] for x in ins}) <= 1:                   # one input: each part trimmed from it in turn
+        ain, base = (ins[0][0], ins[0][1]) if ins else ("0", 0.0)
+        rel = [(a, b) for _n, _b, a, b in ins]
+        vpad = f"[{ain}:v:0]" if video else None
+        labels = {i: g.chain(f"[{ain}:a:{i}]", fx(i, base), "t") for i in order}
+        whole = len(rel) == 1 and rel[0][0] < 0.0005
+        if not whole and (labels or vpad):
+            k = len(rel)
+            vs = g.split(vpad, k, audio=False) if vpad else []
+            per = {i: g.split(labels[i], k) for i in order}
+            segs = ""
+            for j, (a, b) in enumerate(rel):
+                if vpad:
+                    segs += g.chain(vs[j], f"trim=start={a:.4f}:end={b:.4f},setpts=PTS-STARTPTS", "v")
+                for i in order:
+                    segs += g.chain(per[i][j], f"atrim=start={a:.4f}:end={b:.4f},asetpts=PTS-STARTPTS", "a")
+            vc = g.label("vc") if vpad else ""
+            ac = {i: g.label("c") for i in order}
+            g.add(f"{segs}concat=n={k}:v={1 if vpad else 0}:a={len(order)}{vc}{''.join(ac[i] for i in order)}")
+            vpad = vc or vpad
+            labels = ac
+    else:                                               # an input for each part
         segs = ""
-        for j, (a, b) in enumerate(rel):
+        for n, base, a, b in ins:
             if video:
-                segs += g.chain(vs[j], f"trim=start={a:.4f}:end={b:.4f},setpts=PTS-STARTPTS", "v")
+                segs += g.chain(f"[{n}:v:0]", f"trim=start={a:.4f}:end={b:.4f},setpts=PTS-STARTPTS", "v")
             for i in order:
-                segs += g.chain(per[i][j], f"atrim=start={a:.4f}:end={b:.4f},asetpts=PTS-STARTPTS", "a")
+                segs += g.chain(f"[{n}:a:{i}]", [fx(i, base), f"atrim=start={a:.4f}:end={b:.4f}",
+                                                  "asetpts=PTS-STARTPTS"], "a")
         vc = g.label("vc") if video else ""
         ac = {i: g.label("c") for i in order}
-        g.add(f"{segs}concat=n={k}:v={1 if video else 0}:a={len(order)}{vc}{''.join(ac[i] for i in order)}")
-        video = vc or video
+        if video or order:
+            g.add(f"{segs}concat=n={len(ins)}:v={1 if video else 0}:a={len(order)}{vc}"
+                  f"{''.join(ac[i] for i in order)}")
+        vpad = vc or None
         labels = ac
     avail = {i: g.split(labels[i], uses[i]) for i in labels}
     length = job.kept_seconds
@@ -363,11 +414,11 @@ def _sound(g: _Graph, job: Job, ain: str, base: float, rel: list[tuple[float, fl
         srcs = [(avail[i].pop(0), gain) for i, gain in mix]
         if mus and kind != "all" and n == 0:
             srcs.append((mus, 1.0))
-            title = f"{title} and music"
+            title = f"{title} and music"                # track names in the file stay English
         result.append((g.mix(srcs), title))
     if mus and kind == "all":
         result.append((mus, "Music"))
-    return video, kind, result
+    return vpad, kind, result
 
 
 def _sound_tail(g: _Graph, job: Job, outs: list[tuple[str, str]], measured: dict | None, target: float,
@@ -390,7 +441,17 @@ def _picture(g: _Graph, job: Job, p: Plan, video: str, textfile: str = "", srt: 
     pre = []
     if job.hdr:
         pre.append(TONEMAP)
-    pre += edits.picture_chain(job.edit, job.width, job.height)
+    for box in job.edit.hide:                       # parts hidden: on the picture as recorded, before anything else
+        f = edits.hide_box(box, job.width, job.height)
+        if f[0] == "draw":
+            video = g.chain(video, f[1], "hd")
+        else:
+            a, b = g.split(video, 2, audio=False)
+            c, o = g.label("hc"), g.label("ho")
+            g.add(f"{b}{f[1]}{c}")
+            g.add(f"{a}{c}overlay={f[2]}:{f[3]}{o}")
+            video = o
+    pre += edits.picture_chain(job.edit, job.width, job.height, job.fps or 60.0, job.kept_seconds)
     if job.speed != 1:
         pre.append(f"setpts=(PTS-STARTPTS)/{job.speed:g}")
         if job.edit.smooth and job.speed < 1:
@@ -410,7 +471,8 @@ def _picture(g: _Graph, job: Job, p: Plan, video: str, textfile: str = "", srt: 
         g.add(f"{bg}{fg}overlay=(W-w)/2:(H-h)/2{pic}")
     elif job.vertical:
         pos = min(1.0, max(0.0, job.crop_pos))
-        g.add(f"{head}crop=w='min(iw,trunc(ih*9/16/2)*2)':h='min(ih,trunc(iw*16/9/2)*2)':x='(iw-ow)*{pos:.4f}'"
+        where = edits.follow_expr(job.edit.follow, job.speed) if job.edit.follow else f"{pos:.4f}"
+        g.add(f"{head}crop=w='min(iw,trunc(ih*9/16/2)*2)':h='min(ih,trunc(iw*16/9/2)*2)':x='trunc((iw-ow)*({where})/2)*2'"
               f":y='(ih-oh)/2',scale={W}:{H}:flags=lanczos{pic}")
     elif (W, H) != (job.width, job.height):
         g.add(f"{head}scale={W}:{H}:flags=lanczos{pic}")
@@ -421,6 +483,16 @@ def _picture(g: _Graph, job: Job, p: Plan, video: str, textfile: str = "", srt: 
         post.append(edits.text_filter(job.edit.text, H, textfile))
     if srt and job.edit.captions_burn:
         post.append(edits.subtitles_filter(srt, H))
+    logo = job.edit.logo
+    if logo and logo.path and os.path.exists(logo.path):     # a picture over it: under the text, faded with the rest
+        lw, mx, my = edits.logo_place(logo, W, H)
+        lg, o = g.label("lg"), g.label("lo")
+        g.add(f"movie={edits.esc(edits.safe_file(logo.path))},scale={lw}:-2:flags=lanczos,format=rgba,"
+              f"colorchannelmixer=aa={min(1.0, max(0.05, logo.opacity)):.3f}{lg}")
+        x = f"{mx}" if logo.where in ("tl", "bl") else f"W-w-{mx}"
+        y = f"{my}" if logo.where in ("tl", "tr") else f"H-h-{my}"
+        g.add(f"{pic}{lg}overlay={x}:{y}:format=auto{o}")
+        pic = o
     if job.edit.fade_picture and job.preset != "gif":
         post.append(edits.fades(job.out_seconds, job.edit.fade, picture=True))
     pic = g.chain(pic, post, "q")
@@ -430,6 +502,26 @@ def _picture(g: _Graph, job: Job, p: Plan, video: str, textfile: str = "", srt: 
     else:
         g.add(f"{pic}format=yuv420p[v]")
     return "[v]"
+
+
+def _long_graph(args: list[str]) -> tuple[list[str], str]:
+    """A filter graph too long for Windows' command line (32,767 characters in all) goes in a file FFmpeg reads."""
+    for i, a in enumerate(args[:-1]):
+        if a == "-filter_complex" and len(args[i + 1]) > 12000:
+            import tempfile
+            fd, path = tempfile.mkstemp(prefix="hindsight-graph-", suffix=".txt")
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(args[i + 1])
+            return args[:i] + ["-/filter_complex", path] + args[i + 2:], path
+    return args, ""
+
+
+def _gone(path: str):
+    if path:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
 
 
 def _even(v: float) -> int:
@@ -516,16 +608,15 @@ def plan(job: Job) -> Plan | str:
     audio = (96 if total < 2000 else 128 if total < 6000 else 160) if has_sound else 0
     video = int(total - audio)
     if video < 180:
-        return (f"This part is too long to fit in {limit} MB and still look right. "
-                f"Make it shorter than {longest_for(limit, has_sound, speed)} s.")
+        return (tr("This part is too long to fit in {limit} MB and still look right. Make it shorter than {longest_for} s.", limit=limit, longest_for=longest_for(limit, has_sound, speed)))
     for most, under in ((480, 700), (720, 1400), (1080, 4000)):
         if video < under and short > most:
             short, capped[0] = most, True
-            note = f"{most}p to fit"
+            note = tr("{most}p to fit", most=most)
             break
     if video < 1800 and fps > 30:
         fps = 30.0
-        note = (note + ", " if note else "") + "30 frames a second to fit"
+        note = (note + ", " if note else "") + tr("30 frames a second to fit")
     w, h = size(short)
     return Plan(w, h, fps, min(video, good_kbps(w, h, fps)), audio, note)
 
@@ -589,12 +680,14 @@ class Exporter(QObject):
 
     def _ffmpeg(self, args: list[str], dur: float, part: tuple[float, float] = (0.0, 1.0),
                 loglevel: str = "error") -> tuple[bool, str]:
+        args, script = _long_graph(list(args))
         full = [paths.ffmpeg(), "-hide_banner", "-loglevel", loglevel, "-nostdin", "-y", "-progress", "pipe:1",
                 "-nostats", *args]
         try:
             self.proc = children.adopt(subprocess.Popen(full, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                                         creationflags=paths.no_window()))
         except OSError as e:
+            _gone(script)
             return False, str(e)
         err: list[str] = []
         t = threading.Thread(target=lambda: err.extend(self.proc.stderr.read().decode("utf-8", "replace").splitlines()),
@@ -609,6 +702,7 @@ class Exporter(QObject):
                     pass
         self.proc.wait()
         t.join(2)
+        _gone(script)
         self._last_err = "\n".join(err)
         bad = [x for x in err if "Parsed_loudnorm" not in x and not x.startswith(("\t", "{", "}", '"', " "))]
         return self.proc.returncode == 0, (bad[-1] if bad else (err[-1] if err else ""))
@@ -658,11 +752,11 @@ class Exporter(QObject):
                     n_inputs += 1
         return args, music_in, textfile, srt, keep
 
-    def _measure(self, job: Job, inputs: list[str], ain: str, base: float, rel, first_only: bool, music_in,
+    def _measure(self, job: Job, inputs: list[str], ins: list[tuple], first_only: bool, music_in,
                  target: float) -> dict | None:
         """The first pass of "as loud as videos online": how loud the sound is now."""
         g = _Graph()
-        _v, _k, outs = _sound(g, job, ain, base, rel, first_only, music_in, None)
+        _v, _k, outs = _sound(g, job, ins, first_only, music_in, False)
         if len(outs) != 1:
             return None
         outs = _sound_tail(g, job, outs, None, target, measure=True)
@@ -684,7 +778,7 @@ class Exporter(QObject):
             else:
                 ok, msg = self._encode(job, tmp)
             if self.cancelled:
-                ok, msg = False, "Cancelled."
+                ok, msg = False, tr("Cancelled.")
             if ok:
                 os.replace(tmp, out)
         except OSError as e:
@@ -703,7 +797,7 @@ class Exporter(QObject):
             self.progress.emit(1.0)
             self.finished.emit(True, str(out), "")
         else:
-            self.finished.emit(False, "", msg or "It couldn't be saved.")
+            self.finished.emit(False, "", msg or tr("It couldn't be saved."))
 
     def _copy(self, job: Job, tmp: Path) -> tuple[bool, str]:
         """Same quality: the picture as it was recorded. Each part starts on the key picture before it (one part: as
@@ -719,7 +813,7 @@ class Exporter(QObject):
             a0, b0 = real[0]
             inputs = ["-ss", f"{a0:.3f}", "-t", f"{b0 - a0:.3f}", "-i", job.source]
             vin = ["-map", "0:v:0?"]
-            ain, base = "0", a0
+            ins = [("0", a0, 0.0, b0 - a0)]
         else:
             lst = self._temp(".txt")
             lines = []
@@ -734,12 +828,11 @@ class Exporter(QObject):
             lst.write_text("".join(lines), encoding="utf-8")
             inputs = ["-f", "concat", "-safe", "0", "-i", str(lst)]
             vin = ["-map", "0:v:0?"]
-            if sound_new:
-                inputs += ["-ss", f"{real[0][0]:.3f}", "-t", f"{real[-1][1] - real[0][0]:.3f}", "-i", job.source]
-                ain, base = "1", real[0][0]
-            else:
-                ain, base = "0", 0.0
-        n_in = 2 if (len(parts) > 1 and sound_new) else 1
+            ins = []
+            if sound_new:                       # the sound made again from the clip, for the parts copied
+                more, ins = piece_inputs(job, real, 1)
+                inputs += more
+        n_in = 1 + len({x[0] for x in ins}) if (len(parts) > 1 and sound_new) else 1
         extra, music_in, _tf, _srt, keep_caps = self._extras(job, n_in, True, real)
         dur = job.kept_seconds
         if not sound_new:
@@ -748,16 +841,12 @@ class Exporter(QObject):
                     "-avoid_negative_ts", "make_zero", "-map_metadata", "-1" if len(parts) > 1 else "0", *names,
                     "-movflags", "+faststart", str(tmp)]
             return self._ffmpeg(args, dur, (len(real) / (len(real) + 1) if len(parts) > 1 else 0.0, 1.0))
-        if len(parts) > 1:
-            rel = [(ra - base, b - base) for (ra, b) in real]          # the copied parts start at their key pictures
-        else:
-            rel = [(0.0, real[0][1] - real[0][0])]
-        target = edits.LOUD_VIDEO
-        measured = self._measure(job, inputs + extra, ain, base, rel, False, music_in, target) if job.edit.loud else None
+        target = edits.LOUD_VIDEO                           # (the copied parts start at their key pictures)
+        measured = self._measure(job, inputs + extra, ins, False, music_in, target) if job.edit.loud else None
         if self.cancelled:
-            return False, "Cancelled."
+            return False, tr("Cancelled.")
         g = _Graph()
-        _v, _k, outs = _sound(g, job, ain, base, rel, False, music_in, None)
+        _v, _k, outs = _sound(g, job, ins, False, music_in, False)
         outs = _sound_tail(g, job, outs, measured, target)
         maps = [x for lab, _t in outs for x in ("-map", _map(lab))]
         args = [*inputs, *extra, *(["-filter_complex", g.text()] if g.parts else []), *vin, *maps, *keep_caps,
@@ -781,24 +870,22 @@ class Exporter(QObject):
         fmt = job.audio_format if job.audio_format in dict(AUDIO_FORMATS) else "mp3"
         enc = {"mp3": ["-c:a", "libmp3lame", "-q:a", "2"], "m4a": ["-c:a", "aac", "-b:a", "192k"],
                "wav": ["-c:a", "pcm_s16le"], "flac": ["-c:a", "flac"]}[fmt]
-        dur = max(0.05, job.end - job.start)
-        inputs = ["-ss", f"{job.start:.3f}", "-t", f"{dur:.3f}", "-i", job.source]
+        inputs, ins = piece_inputs(job, job.parts, 0)
         ok, msg, tmps = False, "", []
         try:
             if not outs_p:
-                ok, msg = False, "Choose the sound to save."
+                ok, msg = False, tr("Choose the sound to save.")
             else:
-                extra, music_in, _t, _s, _k = self._extras(job, 1, False)
+                extra, music_in, _t, _s, _k = self._extras(job, len({x[0] for x in ins}), False)
                 if _chosen(job)[0] == "all":
                     music_in = None                     # each track a file: music isn't one of them
-                rel = [(a - job.start, b - job.start) for a, b in job.parts]
                 plain = (job.speed == 1 and not job.edit.sound_changed() and len(job.parts) == 1)
                 target = edits.LOUD_SOUND
                 measured = None
                 if job.edit.loud and len(outs_p) == 1:
-                    measured = self._measure(job, inputs + extra, "0", job.start, rel, False, music_in, target)
+                    measured = self._measure(job, inputs + extra, ins, False, music_in, target)
                 g = _Graph()
-                _v, _kind, outs = _sound(g, job, "0", job.start, rel, False, music_in, None)
+                _v, _kind, outs = _sound(g, job, ins, False, music_in, False)
                 outs = _sound_tail(g, job, outs, measured, target)
                 args = [*inputs, *extra]
                 if g.parts:
@@ -814,7 +901,7 @@ class Exporter(QObject):
                              *(["-movflags", "+faststart"] if fmt == "m4a" else []), str(tmp)]
                 ok, msg = self._ffmpeg(args, job.out_seconds, (0.3 if measured else 0.0, 1.0))
                 if self.cancelled:
-                    ok, msg = False, "Cancelled."
+                    ok, msg = False, tr("Cancelled.")
                 if ok:
                     for tmp, path in tmps:
                         os.replace(tmp, path)
@@ -835,29 +922,27 @@ class Exporter(QObject):
             self.progress.emit(1.0)
             self.finished.emit(True, self.saved[0], "")
         else:
-            self.finished.emit(False, "", msg or "It couldn't be saved.")
+            self.finished.emit(False, "", msg or tr("It couldn't be saved."))
 
     def _encode(self, job: Job, tmp: Path) -> tuple[bool, str]:
         p = plan(job)
         if isinstance(p, str):
             return False, p
-        dur = max(0.05, job.end - job.start)
         out_dur = job.out_seconds
-        inputs = ["-ss", f"{job.start:.3f}", "-t", f"{dur:.3f}", "-i", job.source]   # -t on the input: before the speed
+        inputs, ins = piece_inputs(job, job.parts, 0)        # -t on the inputs: before the speed
         gif = job.preset == "gif"
-        extra, music_in, textfile, srt, keep_caps = self._extras(job, 1, True)
+        extra, music_in, textfile, srt, keep_caps = self._extras(job, len({x[0] for x in ins}), True)
         if gif:
             keep_caps = []
-        rel = [(a - job.start, b - job.start) for a, b in job.parts]
         first_only = job.preset == "share"
         target = edits.LOUD_VIDEO
         measured = None
         if job.edit.loud and not gif:
-            measured = self._measure(job, inputs + extra, "0", job.start, rel, first_only, music_in, target)
+            measured = self._measure(job, inputs + extra, ins, first_only, music_in, target)
             if self.cancelled:
-                return False, "Cancelled."
+                return False, tr("Cancelled.")
         g = _Graph()
-        video, _kind, outs = _sound(g, job, "0", job.start, rel, first_only, music_in, "[0:v:0]")
+        video, _kind, outs = _sound(g, job, ins, first_only, music_in, True)
         outs = _sound_tail(g, job, outs, measured, target)
         vout = _picture(g, job, p, video, textfile, srt)
         a_maps = [x for lab, _t in outs for x in ("-map", _map(lab))]
@@ -889,10 +974,10 @@ class Exporter(QObject):
                 break
             vk = int(vk * limit / size * 0.93)          # a little over: once more, a little smaller
             if vk < 150:
-                return False, f"It couldn't be made small enough for {job.limit} MB. Make the part shorter."
+                return False, tr("It couldn't be made small enough for {limit} MB. Make the part shorter.", limit=job.limit)
         else:
             if limit and tmp.exists() and tmp.stat().st_size > limit:
-                return False, f"It couldn't be made small enough for {job.limit} MB. Make the part shorter."
+                return False, tr("It couldn't be made small enough for {limit} MB. Make the part shorter.", limit=job.limit)
         return ok, msg
 
 
@@ -963,7 +1048,7 @@ class Joiner(Exporter):
             total = sum(i["duration"] for i in infos) - d * (len(infos) - 1)
             same = all(i["video"] == infos[0]["video"] and i["audio"] == infos[0]["audio"] for i in infos)
             if same and not d:
-                how = "as they are"
+                how = tr("as they are")
                 lst.parent.mkdir(parents=True, exist_ok=True)
                 quoted = (it.path.replace("\\", "/").replace("'", "'\\''") for it in items)
                 lst.write_text("".join(f"file '{q}'\n" for q in quoted), encoding="utf-8")
@@ -972,7 +1057,7 @@ class Joiner(Exporter):
                                         "-movflags", "+faststart", str(tmp)], total)
                 tracks = list(items[0].tracks or [])
             else:
-                how = "encoded again, as they differ"
+                how = tr("encoded again, as they differ")
                 W, H = _even(infos[0]["width"]), _even(infos[0]["height"])
                 fps = _fps_of(infos[0]["rate"])
                 ins, parts, pairs = [], [], []
@@ -986,7 +1071,7 @@ class Joiner(Exporter):
                         parts.append(f"anullsrc=r=48000:cl=stereo,atrim=duration={inf['duration']:.3f}[a{n}]")
                     pairs.append(f"[v{n}][a{n}]")
                 if d:                           # each into the next: xfade for the picture, acrossfade for the sound
-                    how = "with a fade between each"
+                    how = tr("with a fade between each")
                     vcur, acur, offset = "v0", "a0", infos[0]["duration"] - d
                     for n in range(1, len(items)):
                         parts.append(f"[{vcur}][v{n}]xfade=transition=fade:duration={d:g}:offset={offset:.3f}[xv{n}]")
@@ -1004,7 +1089,7 @@ class Joiner(Exporter):
                                         "-c:a", "aac", "-b:a", "192k", *_names(tracks), *SDR_TAGS,
                                         "-movflags", "+faststart", str(tmp)], total)
             if self.cancelled:
-                ok, msg = False, "Cancelled."
+                ok, msg = False, tr("Cancelled.")
             if ok:
                 os.replace(tmp, out)
                 # markers and track names for the clips page, the markers moved to where each clip now starts
@@ -1034,7 +1119,7 @@ class Joiner(Exporter):
             self.progress.emit(1.0)
             self.finished.emit(True, str(out), how)
         else:
-            self.finished.emit(False, "", msg or "They couldn't be joined.")
+            self.finished.emit(False, "", msg or tr("They couldn't be joined."))
 
 
 # ---------------------------------------------------------------- pictures for the timeline

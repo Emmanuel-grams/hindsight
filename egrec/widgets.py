@@ -4,11 +4,13 @@ from __future__ import annotations
 from PySide6.QtCore import (QEasingCurve, QEvent, QPointF, QRectF, QSize, Qt, QTimer, QVariantAnimation, Signal,
                             QPropertyAnimation)
 from PySide6.QtGui import QColor, QFontMetrics, QPainter, QPen
-from PySide6.QtWidgets import (QAbstractButton, QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton, QSpinBox, QVBoxLayout,
-                               QWidget, QGraphicsOpacityEffect)
+from PySide6.QtWidgets import (QAbstractButton, QComboBox, QDialog, QFrame, QHBoxLayout, QLabel, QLayout, QLineEdit,
+                               QPushButton, QSpinBox, QStyle, QStyleOptionComboBox, QStylePainter, QVBoxLayout, QWidget,
+                               QGraphicsOpacityEffect)
 
 from . import eg_theme as theme
 from . import hotkeys
+from .i18n import tr
 
 NEG = -200.0
 
@@ -94,6 +96,131 @@ def button(text: str, kind: str | None = None, icon: str | None = None) -> QPush
     return b
 
 
+class Question(QDialog):
+    """A question in Hindsight's own look (not Windows' message box): a heading, what it means, and a button that says
+    what it does beside one that doesn't."""
+
+    def __init__(self, parent, title: str, heading: str, text: str, yes: str, no: str = ""):
+        super().__init__(parent, Qt.WindowType.Dialog | Qt.WindowType.WindowTitleHint | Qt.WindowType.WindowCloseButtonHint)
+        self.setWindowTitle(title)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 18, 20, 16)
+        lay.setSpacing(10)
+        lay.addWidget(theme.label(heading, "Subtitle"))
+        body = theme.label(text, "Body", "dim")
+        body.setWordWrap(True)
+        body.setMinimumWidth(400)
+        body.setMaximumWidth(460)
+        lay.addWidget(body)
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        row.addStretch(1)
+        ok, cancel = accent_button(yes), button(no or tr("Cancel"))
+        row.addWidget(ok)
+        row.addWidget(cancel)
+        lay.addSpacing(6)
+        lay.addLayout(row)
+        ok.setDefault(True)
+        ok.setFocus()
+        ok.clicked.connect(self.accept)
+        cancel.clicked.connect(self.reject)
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        theme.set_caption_colour(self)
+
+
+def ask(parent, title: str, heading: str, text: str, yes: str, no: str = "") -> bool:
+    """Question(...) asked; True for yes."""
+    return Question(parent.window() if parent is not None else None, title, heading, text, yes, no).exec() ==         QDialog.DialogCode.Accepted
+
+
+class ToolStrip(QWidget):
+    """Buttons with icons in a row that show their words when there's room and only their icons when there isn't, so
+    they never hold a card wider than its window (their tooltips and names still say what they do)."""
+
+    def __init__(self, spacing: int = 6):
+        super().__init__()
+        self.lay = QHBoxLayout(self)
+        self.lay.setContentsMargins(0, 0, 0, 0)
+        self.lay.setSpacing(spacing)
+        self.lay.setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)     # its own hints decide, below
+        self.items: list[list] = []                     # [button, words]
+        self.compact = False
+        self._full = self._small = 0
+
+    def add(self, b: QPushButton):
+        if not b.accessibleName():
+            b.setAccessibleName(b.text())
+        self.items.append([b, b.text()])
+        self.lay.addWidget(b)
+        b.installEventFilter(self)
+        self._measure()
+
+    def set_text(self, b: QPushButton, words: str):
+        for it in self.items:
+            if it[0] is b and it[1] != words:
+                it[1] = words
+                self._measure()
+
+    def _square(self, b: QPushButton) -> int:
+        return max(30, b.minimumHeight())                # as an icon button: square
+
+    def _measure(self):
+        full = small = 0
+        shown = [it for it in self.items if not it[0].isHidden()]
+        for b, words in shown:
+            b.setMinimumWidth(0)
+            b.setMaximumWidth(16777215)
+            b.setText(words)
+            b.setIconSize(QSize(19, 15))
+            full += b.sizeHint().width()
+            small += self._square(b)
+        gaps = self.lay.spacing() * max(0, len(shown) - 1)
+        self._full, self._small = full + gaps, small + gaps
+        self.compact = False                            # (as measured: words showing)
+        self._apply()
+        self.updateGeometry()
+
+    def _apply(self):
+        compact = self.width() < self._full
+        if compact == self.compact:
+            return
+        self.compact = compact
+        for b, words in self.items:
+            b.setText("" if compact else words)
+            b.setIconSize(QSize(15, 15) if compact else QSize(19, 15))
+            if compact:
+                b.setFixedWidth(self._square(b))
+            else:
+                b.setMinimumWidth(0)
+                b.setMaximumWidth(16777215)
+
+    def sizeHint(self) -> QSize:
+        return QSize(self._full, super().sizeHint().height())
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(self._small, super().minimumSizeHint().height())
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._apply()
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        self._measure()                                 # with the window's style sheet, as it's drawn
+
+    def eventFilter(self, obj, e):
+        if e.type() in (QEvent.Type.ShowToParent, QEvent.Type.HideToParent):
+            self._measure()
+        return False
+
+    def changeEvent(self, e):
+        super().changeEvent(e)
+        if e.type() in (QEvent.Type.StyleChange, QEvent.Type.FontChange):
+            self._measure()
+
+
 # ---------------------------------------------------------------- toggle switch
 
 class ToggleSwitch(QAbstractButton):
@@ -162,13 +289,48 @@ class ToggleSwitch(QAbstractButton):
 
 # ---------------------------------------------------------------- segmented control
 
+class Combo(QComboBox):
+    """A drop-down whose shown text ends in … when it's too long for its width (Qt cuts it off mid-letter), with the
+    whole of it as its tip. Otherwise painted as QComboBox paints itself."""
+
+    def paintEvent(self, e):
+        if self.isEditable():
+            return super().paintEvent(e)
+        p = QStylePainter(self)
+        p.setPen(self.palette().color(self.foregroundRole()))
+        opt = QStyleOptionComboBox()
+        self.initStyleOption(opt)
+        p.drawComplexControl(QStyle.ComplexControl.CC_ComboBox, opt)
+        if self.currentIndex() < 0 and self.placeholderText():
+            opt.palette.setBrush(opt.palette.ColorRole.ButtonText, opt.palette.placeholderText())
+            opt.currentText = self.placeholderText()
+        r = self.style().subControlRect(QStyle.ComplexControl.CC_ComboBox, opt, QStyle.SubControl.SC_ComboBoxEditField,
+                                        self)
+        room = r.width() - (opt.iconSize.width() + 4 if not opt.currentIcon.isNull() else 0) - 4
+        whole = opt.currentText
+        opt.currentText = self.fontMetrics().elidedText(whole, Qt.TextElideMode.ElideRight, max(0, room))
+        cut = opt.currentText != whole
+        if cut != getattr(self, "_cut", False) or (cut and self.toolTip() != whole):
+            self._cut = cut                             # the whole text as its tip while it's cut short
+            if cut:
+                self._tip = self.toolTip() if not getattr(self, "_tip_set", False) else self._tip
+                self._tip_set = True
+                self.setToolTip(whole)
+            elif getattr(self, "_tip_set", False):
+                self.setToolTip(self._tip)
+                self._tip_set = False
+        p.drawControl(QStyle.ControlElement.CE_ComboBoxLabel, opt)
+
+
 class Segmented(QWidget):
     """2–5 mutually exclusive options in a well; the chosen one is a lighter pill that slides."""
     changed = Signal(int)
 
-    def __init__(self, options: list[str], parent=None, current: int = 0, icons: list[str] | None = None):
+    def __init__(self, options: list[str], parent=None, current: int = 0, icons: list[str] | None = None,
+                 snug: bool = False):
         super().__init__(parent)
         self.options, self.icons = options, icons or []
+        self.snug = snug                    # each part as wide as its words (else all as wide as the widest)
         self.current = current
         self.hover = -1
         self._x = Anim(self, float(current))
@@ -179,10 +341,13 @@ class Segmented(QWidget):
         self.setAccessibleName(" / ".join(options))
         theme.notifier.changed.connect(self.update)
 
-    def sizeHint(self):
+    def _needs(self) -> list[int]:
         fm = QFontMetrics(theme.font("Body"))
-        w = max(fm.horizontalAdvance(o) for o in self.options) + 28 + (20 if self.icons else 0)
-        return QSize(w * len(self.options) + 6, theme.H_CONTROL)
+        return [fm.horizontalAdvance(o) + 28 + (20 if self.icons else 0) for o in self.options]
+
+    def sizeHint(self):
+        need = self._needs()
+        return QSize((sum(need) if self.snug else max(need) * len(need)) + 6, theme.H_CONTROL)
 
     def set_current(self, i: int, animate: bool = True):
         i = max(0, min(len(self.options) - 1, i))
@@ -196,14 +361,35 @@ class Segmented(QWidget):
             self.update()
         self.changed.emit(i)
 
+    def _edges(self) -> list[float]:
+        """Where each part starts, and where the last ends."""
+        n, room = len(self.options), self.width() - 6
+        if not self.snug:
+            return [3 + room * i / n for i in range(n + 1)]
+        need = self._needs()
+        x, out = 3.0, [3.0]
+        for v in need:
+            x += room * v / sum(need)
+            out.append(x)
+        return out
+
     def _seg(self, i: int | float) -> QRectF:
-        w = (self.width() - 6) / len(self.options)
-        return QRectF(3 + i * w, 3, w, self.height() - 6)
+        """Part i; between two (the pill on its way) part way from one to the other."""
+        ed = self._edges()
+        n = len(self.options)
+        a = max(0, min(n - 1, int(i)))
+        f = max(0.0, min(1.0, i - a)) if a < n - 1 else 0.0
+        b = min(n - 1, a + 1)
+        x = ed[a] + (ed[b] - ed[a]) * f
+        w = (ed[a + 1] - ed[a]) + ((ed[b + 1] - ed[b]) - (ed[a + 1] - ed[a])) * f
+        return QRectF(x, 3, w, self.height() - 6)
+
+    def _at(self, x: float) -> int:
+        ed = self._edges()
+        return next((i for i in range(len(self.options)) if ed[i] <= x < ed[i + 1]), -1)
 
     def mouseMoveEvent(self, e):
-        w = (self.width() - 6) / len(self.options)
-        h = int((e.position().x() - 3) // w)
-        h = h if 0 <= h < len(self.options) else -1
+        h = self._at(e.position().x())
         if h != self.hover:
             self.hover = h
             self.update()
@@ -213,8 +399,9 @@ class Segmented(QWidget):
         self.update()
 
     def mousePressEvent(self, e):
-        w = (self.width() - 6) / len(self.options)
-        self.set_current(int((e.position().x() - 3) // w))
+        i = self._at(e.position().x())
+        if i >= 0:
+            self.set_current(i)
 
     def keyPressEvent(self, e):
         if e.key() in (Qt.Key.Key_Left, Qt.Key.Key_Up):
@@ -244,13 +431,19 @@ class Segmented(QWidget):
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawRoundedRect(pill.adjusted(.5, .5, -.5, -.5), 4, 4)
         p.setFont(theme.font("Body"))
+        fm = QFontMetrics(theme.font("Body"))
+        # the icons go first when the words don't fit beside them; then the words are shortened with …
+        icons = bool(self.icons) and all(fm.horizontalAdvance(o) + 34 <= self._seg(i).width()
+                                         for i, o in enumerate(self.options))
         for i, o in enumerate(self.options):
             r = self._seg(i)
             col = k.text if i == self.current else k.text2
             if not self.isEnabled():
                 col = k.text3
-            if i < len(self.icons) and self.icons[i]:
-                fm = QFontMetrics(theme.font("Body"))
+            icon = icons and i < len(self.icons) and self.icons[i]
+            room = int(r.width()) - 12 - (22 if icon else 0)          # too narrow for the words: shortened with …
+            o = fm.elidedText(o, Qt.TextElideMode.ElideRight, max(0, room))
+            if icon:
                 tw = fm.horizontalAdvance(o) + 22
                 x0 = r.center().x() - tw / 2
                 theme.paint_icon(p, QRectF(x0, r.center().y() - 7, 14, 14), self.icons[i], col)
@@ -291,7 +484,7 @@ class LevelMeter(QWidget):
         self.active = False
         self.setMinimumWidth(120)
         self.setFixedHeight((10 if compact else 14) + (14 if show_scale else 0))
-        self.setAccessibleName("Level")
+        self.setAccessibleName(tr("Level"))
         theme.notifier.changed.connect(self.update)
 
     def set_levels(self, peak: tuple[float, float], rms: tuple[float, float], clipped: bool = False):
@@ -307,7 +500,7 @@ class LevelMeter(QWidget):
                 self._hold_t[c] = now
         if clipped:
             self.clipped = True
-        self.setAccessibleDescription(f"{max(self.peak):.0f} dB")
+        self.setAccessibleDescription(tr("{number:.0f} dB", number=max(self.peak)))
         self.update()
 
     def clear(self):
@@ -365,7 +558,7 @@ class LevelMeter(QWidget):
         p.setBrush(k.bad if self.clipped else k.field)
         p.drawRoundedRect(QRectF(self.width() - clip_w, 0, clip_w, bar_h), 2, 2)
         if self.show_scale:
-            p.setPen(k.text3)
+            p.setPen(k.text2)
             f = theme.font("Caption")
             f.setPixelSize(10)
             p.setFont(f)
@@ -396,7 +589,7 @@ class RoundAction(QAbstractButton):
 
     def set_kind(self, kind: str):
         self.kind = kind
-        self.setAccessibleName("Stop recording" if kind == "stop" else "Start recording")
+        self.setAccessibleName(tr("Stop recording") if kind == "stop" else tr("Start recording"))
         if kind == "stop" and theme.animations_allowed():
             self._pulse_timer.start()
         else:
@@ -629,7 +822,7 @@ class Toast(QWidget):
         self.text.setWordWrap(True)
         self.btn = button("", "ghost")
         self.btn.clicked.connect(self._act)
-        self.close_btn = theme.icon_button("close", "Close", 12)
+        self.close_btn = theme.icon_button("close", tr("Close"), 12)
         self.close_btn.setFixedSize(26, 26)
         self.close_btn.clicked.connect(self.hide)
         lay.addWidget(self.icon)
@@ -746,7 +939,7 @@ class KeyField(QLineEdit):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
         self.off = self.addAction(theme.icon("close", "dim"), QLineEdit.ActionPosition.TrailingPosition)
-        self.off.setToolTip("Turn off")
+        self.off.setToolTip(tr("Turn off"))
         self.off.triggered.connect(self._turn_off)
         theme.notifier.changed.connect(lambda: self.off.setIcon(theme.icon("close", "dim")))
         self._show()
@@ -761,7 +954,7 @@ class KeyField(QLineEdit):
         self.setText(hotkeys.show(self.keys))
         self.setPlaceholderText("")
         self.off.setVisible(bool(self.keys))
-        self.setToolTip("Click, then press the keys" if self.isEnabled() else "")
+        self.setToolTip(tr("Click, then press the keys") if self.isEnabled() else "")
 
     def listen(self):
         if self._listening:
@@ -769,7 +962,7 @@ class KeyField(QLineEdit):
         self._listening = True
         self.off.setVisible(False)
         self.setText("")
-        self.setPlaceholderText("Press a key or a mouse side button…" if self.mouse else "Press keys…")
+        self.setPlaceholderText(tr("Press a key or a mouse side button…") if self.mouse else tr("Press keys…"))
         self.setFocus(Qt.FocusReason.OtherFocusReason)
         self.listening.emit(True)
 
@@ -841,9 +1034,9 @@ class KeyField(QLineEdit):
         if keys is None:
             mods = hotkeys.held(e.modifiers(), e.nativeVirtualKey())
             if e.nativeVirtualKey() in hotkeys.MODIFIER_KEYS or not e.nativeVirtualKey():
-                self.setPlaceholderText(f"{mods}+…" if mods else "Press keys…")
+                self.setPlaceholderText(f"{mods}+…" if mods else tr("Press keys…"))
             else:
-                self.setPlaceholderText("That key can't be used")
+                self.setPlaceholderText(tr("That key can't be used"))
             return
         self._take(keys)
 
@@ -856,7 +1049,7 @@ class KeyField(QLineEdit):
             self._take(hotkeys.event_keys(e) or "Print Screen")
             return
         mods = hotkeys.held(e.modifiers())
-        self.setPlaceholderText(f"{mods}+…" if mods else "Press keys…")
+        self.setPlaceholderText(f"{mods}+…" if mods else tr("Press keys…"))
 
 
 class PadField(QLineEdit):
@@ -875,7 +1068,7 @@ class PadField(QLineEdit):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
         self.off = self.addAction(theme.icon("close", "dim"), QLineEdit.ActionPosition.TrailingPosition)
-        self.off.setToolTip("Turn off")
+        self.off.setToolTip(tr("Turn off"))
         self.off.triggered.connect(lambda: self._take(""))
         theme.notifier.changed.connect(lambda: self.off.setIcon(theme.icon("close", "dim")))
         pads.heard.connect(self._heard)
@@ -889,9 +1082,9 @@ class PadField(QLineEdit):
     def _show(self):
         if self._listening:
             return
-        self.setText(self.value or "None")
+        self.setText(self.value or tr("None"))
         self.off.setVisible(bool(self.value))
-        self.setToolTip("Click, then press buttons on the controller")
+        self.setToolTip(tr("Click, then press buttons on the controller"))
 
     def listen(self):
         if self._listening:
@@ -899,8 +1092,8 @@ class PadField(QLineEdit):
         self._listening = True
         self.off.setVisible(False)
         self.setText("")
-        self.setPlaceholderText("Press buttons on the controller…" if self.pads.any_connected or self.pads.dll is None
-                                else "Connect a controller, then press…")
+        self.setPlaceholderText(tr("Press buttons on the controller…") if self.pads.any_connected or self.pads.dll is None
+                                else tr("Connect a controller, then press…"))
         self.setFocus(Qt.FocusReason.OtherFocusReason)
         self.pads.listen(True)
 

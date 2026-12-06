@@ -16,6 +16,7 @@ from PySide6.QtWidgets import QWidget
 from . import children
 from . import eg_theme as theme
 from . import paths
+from .i18n import tr
 
 FPS = 120                     # the most; Settings › Video can make it 60 or 30. The preview is about 3 frames behind
 MOST = (1280, 720)            # the largest picture asked for; the preview is never shown bigger than a corner of the screen
@@ -75,14 +76,14 @@ class Preview(QObject):
         if self.s["source"] == "card":                         # the recording has the card; there's no second look
             self._stop()
             self.image = QImage()
-            self._say("A capture card isn't shown here while it's captured. Its picture is in clips and recordings.")
+            self._say(tr("A capture card isn't shown here while it's captured. Its picture is in clips and recordings."))
             return
         t = self.engine.capture_target()
         if t is None:
             self._stop()
             self.image = QImage()
-            self._say("The part of the screen isn't on a connected screen." if self.s["source"] == "region" else
-                      "The window to capture isn't open.")
+            self._say(tr("The part of the screen isn't on a connected screen.") if self.s["source"] == "region" else
+                      tr("The window to capture isn't open."))
             return
         kind, handle, sw, sh = t
         sw, sh = max(2, sw), max(2, sh)
@@ -121,7 +122,7 @@ class Preview(QObject):
             proc = children.adopt(subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                                    stderr=subprocess.PIPE, bufsize=0, creationflags=paths.no_window()))
         except OSError as e:
-            self._say(f"The preview couldn't start: {e}")
+            self._say(tr("The preview couldn't start: {e}", e=e))
             return
         self._proc, self._running = proc, want
         threading.Thread(target=self._read, args=(proc, w, h), daemon=True).start()
@@ -166,7 +167,7 @@ class Preview(QObject):
         if proc is not self._proc:
             return
         self._proc, self._running = None, None
-        self._say("The preview stopped. It tries again in a moment." if not text else f"The preview stopped: {text}")
+        self._say(tr("The preview stopped. It tries again in a moment.") if not text else tr("The preview stopped: {text_}", text_=text))
         QTimer.singleShot(2000, self.refresh)
 
     def _take(self):
@@ -261,9 +262,9 @@ class PreviewView(QWidget):
         if not img.isNull():
             p.drawImage(self.picture_rect(), img)
         if img.isNull() or self.p.message:
-            p.setPen(QColor(k.text3) if img.isNull() else QColor("#ffffff"))
+            p.setPen(QColor(k.text2) if img.isNull() else QColor("#ffffff"))
             p.setFont(theme.font("Caption"))
-            text = self.p.message or "Starting the preview…"
+            text = self.p.message or tr("Starting the preview…")
             box = r.adjusted(12, 8, -12, -8)
             if not img.isNull():
                 p.fillRect(QRectF(r.left(), r.bottom() - 30, r.width(), 30), QColor(0, 0, 0, 170))

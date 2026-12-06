@@ -13,6 +13,7 @@ from PySide6.QtWidgets import QHBoxLayout, QWidget
 from . import eg_theme as theme
 from .pip import leave_out_of_capture
 from .widgets import accent_button, button
+from .i18n import tr
 
 LEAST = 64            # Windows' pixels, the smallest part
 
@@ -54,9 +55,9 @@ class _Veil(QWidget):
         bl = QHBoxLayout(self.bar)
         bl.setContentsMargins(8, 8, 8, 8)
         bl.setSpacing(8)
-        self.use = accent_button("Use this part")
+        self.use = accent_button(tr("Use this part"))
         self.use.clicked.connect(self._take)
-        cancel = button("Cancel")
+        cancel = button(tr("Cancel"))
         cancel.clicked.connect(lambda: self.done.emit(None))
         bl.addWidget(self.use)
         bl.addWidget(cancel)
@@ -169,7 +170,7 @@ class _Veil(QWidget):
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawRect(r.adjusted(-1, -1, 1, 1))
         phys = self._physical()
-        text = f"{phys[2]} × {phys[3]}" if phys else "Too small"
+        text = f"{phys[2]} × {phys[3]}" if phys else tr("Too small")
         f = QFont(self.font())
         f.setPointSizeF(10)
         p.setFont(f)
@@ -184,7 +185,7 @@ class _Veil(QWidget):
     def _hint(self, p: QPainter, k):
         if not self.geometry().contains(QCursor.pos()) and len(QGuiApplication.screens()) > 1:
             return                                      # said on the screen with the pointer only
-        text = "Drag over the part of the screen to record.   Esc: cancel"
+        text = tr("Drag over the part of the screen to record.   Esc: cancel")
         f = QFont(self.font())
         f.setPointSizeF(11)
         p.setFont(f)

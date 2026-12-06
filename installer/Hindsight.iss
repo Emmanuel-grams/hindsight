@@ -66,17 +66,23 @@ Source: "{#SrcDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs cre
 
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"; Comment: "Save moments, record the screen and test your microphone"; AppUserModelID: "Hindsight"
-Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; AppUserModelID: "Hindsight"; Tasks: desktopicon
+; (an update that installs itself leaves the desktop as the person left it: a deleted icon stays deleted)
+Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; AppUserModelID: "Hindsight"; Tasks: desktopicon; Check: not SelfUpdate
 
 [Registry]
 ; the same value Settings > Startup and messages writes, so the switch there shows it
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "{#AppName}"; ValueData: """{app}\{#AppExe}"" --startup"; Tasks: startup
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "{#AppName}"; ValueData: """{app}\{#AppExe}"" --startup"; Tasks: startup; Check: not SelfUpdate
+; and Windows' own on/off beside it (Task Manager's Startup apps): on, even if it was switched off there before
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"; ValueType: binary; ValueName: "{#AppName}"; ValueData: "02 00 00 00 00 00 00 00 00 00 00 00"; Tasks: startup; Check: not SelfUpdate
 ; whoever turned it on (here or in Settings), it goes with the app
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "{#AppName}"; Flags: uninsdeletevalue dontcreatekey
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"; ValueType: none; ValueName: "{#AppName}"; Flags: uninsdeletevalue dontcreatekey
 
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent
+; an update Hindsight installed by itself (/relaunch=window, tray or none): Hindsight comes back as it was
+Filename: "{app}\{#AppExe}"; Parameters: "--updated"; Flags: nowait; Check: Relaunch('window')
+Filename: "{app}\{#AppExe}"; Parameters: "--updated --tray"; Flags: nowait; Check: Relaunch('tray')
 
 [UninstallRun]
 ; close a running copy first; it finishes and saves a recording that is running
@@ -87,6 +93,17 @@ Filename: "{app}\{#AppExe}"; Parameters: "--quit"; Flags: runhidden waituntilter
 Type: filesandordirs; Name: "{localappdata}\Hindsight"
 
 [Code]
+// started by Hindsight itself to install an update (egrec/updates.py): /relaunch=window, tray or none
+function SelfUpdate: Boolean;
+begin
+  Result := ExpandConstant('{param:relaunch|}') <> '';
+end;
+
+function Relaunch(How: String): Boolean;
+begin
+  Result := CompareText(ExpandConstant('{param:relaunch|}'), How) = 0;
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Code: Integer;

@@ -9,6 +9,7 @@ from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 
 from . import paths
+from .i18n import tr
 
 os.environ["PATH"] = str(paths.bin_dir()) + os.pathsep + os.environ.get("PATH", "")
 import mpv  # noqa: E402
@@ -52,6 +53,14 @@ def _make_mpv(**options) -> mpv.MPV:
     return m
 
 
+def edl_url(path: str, pieces: list[tuple[float, float]]) -> str:
+    """The pieces of a file played one after another, as one (mpv's EDL): seamless, and exact to the frame at each
+    cut. Its time is the editor's timeline time."""
+    p = path.replace("\\", "/")
+    name = f"%{len(p.encode('utf-8'))}%{p}"
+    return "edl://" + ";".join(f"{name},{a:.6f},{max(0.001, b - a):.6f}" for a, b in pieces)
+
+
 def _num(x) -> float:
     try:
         x = float(x or 0.0)
@@ -64,6 +73,7 @@ class VideoView(QOpenGLWidget):
     _render = Signal()
     _prop = Signal(str, object)
     _event = Signal(int)
+    _refilter = Signal()
 
     timeChanged = Signal(float)
     durationChanged = Signal(float)
@@ -71,6 +81,7 @@ class VideoView(QOpenGLWidget):
     loaded = Signal()
     failed = Signal(str)
     clicked = Signal()
+    doubleClicked = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -91,10 +102,15 @@ class VideoView(QOpenGLWidget):
         self.m = _make_mpv(log_handler=self._log, loglevel="warn", vo="libmpv", hwdec="auto-safe", keep_open="yes",
                            idle="yes", osc="no", osd_level="0", input_default_bindings="no", input_vo_keyboard="no",
                            hr_seek="yes", hr_seek_framedrop="no", ytdl="no", audio_pitch_correction="yes",
-                           scale="spline36", dscale="mitchell", cscale="spline36", image_display_duration="inf",
+                           scale="spline36", dscale="spline36", cscale="spline36", image_display_duration="inf",
                            demuxer_max_back_bytes="256MiB")
+        # Shrinking the picture to fit (a 1080p clip shows at about half its size beside the timeline): spline36 over
+        # every pixel it covers, in the file's own brightness steps as other players do. Measured on sharp text at
+        # 50 %: as near a proper shrink as any filter (FFmpeg's lanczos), and a third more fine detail than mitchell.
+        # (Linear light, libmpv's default, makes light text on dark thicker and brighter than it is.)
         # EG Tessel for text and captions, on a soft box, as in the saved file
-        for name, value in (("osd-fonts-dir", str(paths.fonts_dir())), ("sub-fonts-dir", str(paths.fonts_dir())),
+        for name, value in (("correct-downscaling", "yes"), ("linear-downscaling", "no"),
+                            ("osd-fonts-dir", str(paths.fonts_dir())), ("sub-fonts-dir", str(paths.fonts_dir())),
                             ("sub-font", "EG Tessel"), ("sub-bold", "yes"), ("sub-font-size", "36"),
                             ("sub-border-style", "background-box"), ("sub-back-color", "0.0/0.0/0.0/0.56"),
                             ("sub-margin-y", "40")):
@@ -110,13 +126,17 @@ class VideoView(QOpenGLWidget):
         self._render.connect(self._on_render, Qt.ConnectionType.QueuedConnection)
         self._prop.connect(self._on_prop, Qt.ConnectionType.QueuedConnection)
         self._event.connect(self._on_event, Qt.ConnectionType.QueuedConnection)
+        self._refilter.connect(self._filters_again, Qt.ConnectionType.QueuedConnection)
         for name in ("time-pos", "duration", "pause", "container-fps"):
             self.m.observe_property(name, lambda n, v: (not self.closed) and self._prop.emit(n, v))
         self.m.register_event_callback(self._mpv_event)
 
     # ---------------------------------------------------------------- mpv's thread -> ours
     def _log(self, level, prefix, text):
-        if level in ("error", "fatal"):
+        if "Disabling filter" in text and getattr(self, "_vf", ""):
+            self._refilter.emit()               # it met a picture still on the graphics card: once more
+            return
+        if level in ("error", "fatal") and prefix not in ("ffmpeg", "lavfi", "vf"):
             self.error = text.strip()
 
     def _mpv_event(self, event):
@@ -153,7 +173,7 @@ class VideoView(QOpenGLWidget):
             self._busy = False
             self.loaded.emit()
         elif eid == -1:
-            self.failed.emit(self.error or "This file can't be played.")
+            self.failed.emit(self.error or tr("This file can't be played."))
 
     # ---------------------------------------------------------------- drawing
     def initializeGL(self):
@@ -179,10 +199,16 @@ class VideoView(QOpenGLWidget):
         if e.button() == Qt.MouseButton.LeftButton:
             self.clicked.emit()
 
+    def mouseDoubleClickEvent(self, e):
+        """The second press of a double click: clicked isn't sent again (the first one was)."""
+        if e.button() == Qt.MouseButton.LeftButton:
+            self.doubleClicked.emit()
+
     # ---------------------------------------------------------------- commands
-    def load(self, path: str, start: float = 0.0, paused: bool = True):
+    def load(self, path: str, start: float = 0.0, paused: bool = True, pieces: list | None = None):
+        """The file, or pieces of it one after another (the editor's timeline)."""
         if self.ctx is None:
-            self._pending = (path, start, paused)
+            self._pending = (path, start, paused, pieces)
             return
         self.path = path
         self.error = ""
@@ -190,7 +216,8 @@ class VideoView(QOpenGLWidget):
         self.m.pause = paused
         self.set_sound(1)                   # a mix set for the last file may name tracks this one hasn't
         try:
-            self.m.command("loadfile", path, "replace", "-1", f"start={start:.3f}")
+            self.m.command("loadfile", edl_url(path, pieces) if pieces else path, "replace", "-1",
+                           f"start={start:.3f}")
         except (mpv.ShutdownError, SystemError) as e:
             self.failed.emit(str(e))
 
@@ -252,6 +279,13 @@ class VideoView(QOpenGLWidget):
                 self.m["lavfi-complex"] = ""
                 self.m.aid = "no"           # mpv still holds the track chosen before the mix: same again would do nothing
             self.m.aid = "no" if track is None else str(track)
+        except Exception:
+            pass
+
+    def set_speed(self, v: float):
+        try:
+            if abs(float(self.m.speed or 1.0) - v) > 1e-6:
+                self.m.speed = v
         except Exception:
             pass
 
@@ -324,14 +358,49 @@ class VideoView(QOpenGLWidget):
                 pass
 
     def set_filters(self, graph: str):
-        """Picture filters from libavfilter (a colour look, sharper), "" for none."""
+        """Picture filters from libavfilter (a colour look, sharper, parts hidden), "" for none.
+
+        They take pictures in memory, not on the graphics card: while any are on, the decoder copies its pictures
+        back (a little more work), and when they're off again it keeps them on the card."""
         want = f"lavfi=[{graph}]" if graph else ""
+        if getattr(self, "_vf", "") == want:
+            return
+        self._hw_copy(bool(graph))
         try:
-            if (self._vf if hasattr(self, "_vf") else "") != want:
-                self.m["vf"] = want
-                self._vf = want
+            self.m["vf"] = want
+            self._vf = want
+            self._vf_tries = 0
         except Exception:
             self._vf = ""
+
+    def _hw_copy(self, on: bool):
+        if getattr(self, "_copying", False) == on:
+            return
+        for mode in (("auto-copy-safe", "auto-copy") if on else ("auto-safe",)):
+            try:
+                self.m["hwdec"] = mode
+                self._copying = on
+                return
+            except Exception:
+                continue
+
+    def _filters_again(self):
+        """The filters were put on while the decoder still gave pictures on the card: they're set again (a few times
+        at most) once it gives them in memory."""
+        want = getattr(self, "_vf", "")
+        if self.closed or not want or getattr(self, "_vf_tries", 0) >= 3:
+            return
+        self._vf_tries = getattr(self, "_vf_tries", 0) + 1
+
+        def again():
+            if self.closed or getattr(self, "_vf", "") != want:
+                return
+            try:
+                self.m["vf"] = ""
+                self.m["vf"] = want
+            except Exception:
+                pass
+        QTimer.singleShot(150, again)
 
     def set_text(self, text: str, where: str = "bottom", aspect: float = 16 / 9):
         """Words on the picture, where and as big as Text puts them in the saved file (aspect: the picture's shape,

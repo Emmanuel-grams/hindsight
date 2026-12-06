@@ -17,6 +17,7 @@ import os
 import subprocess
 import sys
 import threading
+from .i18n import tr
 
 FPS = 30
 MODEL = "rvm_mobilenetv3_fp16.onnx"
@@ -52,17 +53,17 @@ def main(argv: list[str]) -> int:
         import numpy as np
         import onnxruntime as ort
     except ImportError as e:
-        _say(f"The person model's runtime is missing ({e.name}).")
+        _say(tr("The person model's runtime is missing ({name}).", name=e.name))
         return 3
     so = ort.SessionOptions()
     so.log_severity_level = 3
     try:
         sess = ort.InferenceSession(model, so, providers=["DmlExecutionProvider", "CPUExecutionProvider"])
     except Exception as e:                      # noqa: BLE001 (any failure to load is said the same way)
-        _say(f"The person model couldn't be loaded: {e}")
+        _say(tr("The person model couldn't be loaded: {e}", e=e))
         return 3
     gpu = "DmlExecutionProvider" in sess.get_providers()
-    _say(f"person model on the {'graphics card' if gpu else 'processor'}")
+    _say("person model on the graphics card" if gpu else "person model on the processor")
     no_window = 0x08000000 if os.name == "nt" else 0
     cam_proc = subprocess.Popen(
         [ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "dshow", "-rtbufsize", "64M", "-i", f"video={cam}",
@@ -122,7 +123,7 @@ def main(argv: list[str]) -> int:
         cam_proc.kill()
     if done.is_set():
         err = cam_proc.stderr.read().decode("utf-8", "replace").strip().splitlines()
-        _say(f"The camera stopped. {err[-1] if err else ''}")
+        _say(tr("The camera stopped. {value}", value=err[-1] if err else ''))
         return 2
     return 0
 
@@ -183,7 +184,7 @@ class PersonKey:
         except subprocess.TimeoutExpired:
             self.proc.kill()
         bad = [t for t in self.notes if not t.startswith("person model on")]
-        self.failed = bad[-1] if bad else f"the helper ended (code {self.proc.returncode})"
+        self.failed = bad[-1] if bad else tr("the helper ended (code {returncode})", returncode=self.proc.returncode)
 
     def stop(self):
         try:

@@ -14,10 +14,11 @@ from PySide6.QtWidgets import QHBoxLayout, QMenu, QVBoxLayout, QWidget
 
 from . import eg_theme as theme
 from .preview import Preview, PreviewView
+from .i18n import tr
 
 WDA_NONE, WDA_EXCLUDEFROMCAPTURE = 0x0, 0x11
 EDGE = 8                                   # px of the border that resizes
-SIZES = [("Small", 320), ("Medium", 480), ("Large", 720)]
+SIZES = [(tr("Small"), 320), (tr("Medium"), 480), (tr("Large"), 720)]
 OPACITY = [100, 85, 70, 50]
 
 _u = ctypes.windll.user32
@@ -46,7 +47,7 @@ class PipWindow(QWidget):
                          Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.WindowDoesNotAcceptFocus)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-        self.setWindowTitle("Hindsight · Picture in picture")
+        self.setWindowTitle(tr("Hindsight · Picture in picture"))
         self.setMouseTracking(True)
         self.engine, self.s, self.preview = engine, settings, preview
         self.setMinimumSize(192, 108)
@@ -66,9 +67,9 @@ class PipWindow(QWidget):
         bl = QHBoxLayout(self.bar)
         bl.setContentsMargins(4, 4, 4, 4)
         bl.setSpacing(2)
-        self.open_btn = theme.icon_button("window", "Open Hindsight", 14)
+        self.open_btn = theme.icon_button("window", tr("Open Hindsight"), 14)
         self.open_btn.clicked.connect(self.openApp.emit)
-        self.close_btn = theme.icon_button("close", "Close picture in picture", 14)
+        self.close_btn = theme.icon_button("close", tr("Close picture in picture"), 14)
         self.close_btn.clicked.connect(self.close)
         for b in (self.open_btn, self.close_btn):
             b.setFixedSize(28, 28)
@@ -235,7 +236,7 @@ class PipWindow(QWidget):
 
     def contextMenuEvent(self, e):
         m = QMenu(self)
-        m.addAction("Open Hindsight").triggered.connect(self.openApp.emit)
+        m.addAction(tr("Open Hindsight")).triggered.connect(self.openApp.emit)
         m.addSeparator()
         sizes = QActionGroup(m)
         for name, w in SIZES:
@@ -245,14 +246,14 @@ class PipWindow(QWidget):
             sizes.addAction(a)
             m.addAction(a)
         m.addSeparator()
-        sub = m.addMenu("See-through")
+        sub = m.addMenu(tr("See-through"))
         for pc in OPACITY:
-            a = QAction("Not at all" if pc == 100 else f"{100 - pc} %", sub, checkable=True)
+            a = QAction(tr("Not at all") if pc == 100 else f"{100 - pc} %", sub, checkable=True)
             a.setChecked(int(self.s["pip_opacity"]) == pc)
             a.triggered.connect(lambda _=False, pc=pc: self.s.set("pip_opacity", pc))
             sub.addAction(a)
         m.addSeparator()
-        m.addAction("Close").triggered.connect(self.close)
+        m.addAction(tr("Close")).triggered.connect(self.close)
         m.aboutToShow.connect(lambda: theme.round_popup(m))
         leave_out_of_capture(m)
         m.exec(e.globalPos())
@@ -268,7 +269,7 @@ class PipWindow(QWidget):
             self.view.badge_role = "warn" if e.paused else "bad"
             self._clock.start()
         elif e.replay_active:
-            self.view.badge = "Replay on"
+            self.view.badge = tr("Replay on")
             self.view.badge_role = "good"
             self._clock.stop()
         else:

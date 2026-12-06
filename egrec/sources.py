@@ -7,6 +7,7 @@ from ctypes import wintypes
 from dataclasses import dataclass
 
 from PySide6.QtGui import QIcon, QImage, QPixmap
+from .i18n import tr
 
 _u = ctypes.WinDLL("user32", use_last_error=True)
 _k = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -78,7 +79,7 @@ class Monitor:
     def label(self) -> str:
         n = self.friendly or self.name.replace("\\\\.\\", "")
         hz = f" · {self.refresh:.0f} Hz" if self.refresh else ""
-        return f"{n} — {self.width} × {self.height}{hz}" + (" (main)" if self.primary else "")
+        return f"{n} — {self.width} × {self.height}{hz}" + (tr(" (main)") if self.primary else "")
 
 
 def _screens() -> list[tuple[int, int, str, float]]:

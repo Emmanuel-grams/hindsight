@@ -21,6 +21,7 @@ from PySide6.QtWidgets import QAbstractButton, QWidget
 from shiboken6 import isValid
 
 from . import eg_theme as theme
+from .i18n import tr
 
 WIDTH, HEIGHT = 46, 32                   # each window button, as Windows 11 has them
 BAND = 32                                # the top band that moves the window
@@ -101,7 +102,7 @@ class CaptionButton(QAbstractButton):
     """Minimize, maximize or close, drawn as Windows 11 draws them, in the theme's colours."""
 
     GLYPHS = {"min": "", "max": "", "restore": "", "close": ""}
-    NAMES = {"min": "Minimize", "max": "Maximize", "restore": "Restore down", "close": "Close"}
+    NAMES = {"min": tr("Minimize"), "max": tr("Maximize"), "restore": tr("Restore down"), "close": tr("Close")}
 
     def __init__(self, kind: str, parent: QWidget):
         super().__init__(parent)
@@ -201,6 +202,9 @@ class Chrome(QObject):
 
     def place(self):
         b = self.buttons
+        if self.w.isFullScreen():               # the clip editor's full screen: the picture alone
+            b.hide()
+            return
         b.move(self.w.width() - b.width(), 0)
         b.show()
         b.raise_()
@@ -270,6 +274,8 @@ class Chrome(QObject):
         return None
 
     def _hit(self, lparam: int) -> int:
+        if self.w.isFullScreen():               # nothing to move or resize by
+            return HTCLIENT
         x, y = _words(lparam)
         pt = wintypes.POINT(x, y)
         _u.ScreenToClient(self._hwnd, ctypes.byref(pt))

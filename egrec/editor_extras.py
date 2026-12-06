@@ -1,5 +1,5 @@
-"""The clip editor's changes beyond the part to save: parts split off and left out; each track's menu (a part silenced
-or turned down, clean-up, timing); music under the clip; the picture (zoom, colour, text, smooth slow motion, size,
+"""The clip editor's changes beyond the timeline itself: the pieces' menu; each track's menu (a piece silenced or turned
+down, clean-up, timing); music under the clip; the picture (zoom, colour, text, smooth slow motion, size,
 frame rate, format); the save's sound (as loud as videos online, fades); captions; and saving a frame. Built into the
 editor's panel and shown in its player as they'll be saved. The Editor class mixes this in."""
 from __future__ import annotations
@@ -11,35 +11,42 @@ from dataclasses import replace as _replace
 from pathlib import Path
 
 from PySide6.QtCore import QPoint, QStandardPaths, Qt
-from PySide6.QtGui import QActionGroup
+from PySide6.QtGui import QActionGroup, QPixmap
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout,
-                               QLineEdit, QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QSlider, QToolButton,
+                               QLineEdit, QMenu, QPlainTextEdit, QProgressBar, QSlider, QToolButton,
                                QVBoxLayout, QWidget)
 
 from . import captions as speech
-from . import edits, exporter, hotkeys, look, paths
+from . import edits, exporter, hotkeys, i18n, look, paths
 from . import eg_theme as theme
 from . import library as lib
+from . import timeline as tl
 from .editor_tools import Fold, OffsetDialog, labelled
-from .widgets import Segmented, ToggleSwitch, button
+from .widgets import Combo, Segmented, ToggleSwitch, ask, button
+from .i18n import tr, trn
 
-ZOOMS = [(1.0, "No zoom"), (1.25, "1.25×"), (1.5, "1.5×"), (2.0, "2×"), (3.0, "3×")]
-SIZES = [(0, "As it is"), (1440, "1440p at most"), (1080, "1080p at most"), (720, "720p at most")]
-RATES = [(0, "As it is"), (60, "60 frames a second"), (30, "30 frames a second")]
-CODECS = [("h264", "H.264: plays everywhere"), ("hevc", "HEVC: smaller, newer players"),
-          ("av1", "AV1: smallest, newest players")]
-FADES = [(0.0, "No fade"), (0.3, "Short fade in and out"), (1.0, "Long fade in and out")]
-PLACES = [("bottom", "At the bottom"), ("top", "At the top"), ("tl", "Top left"), ("tr", "Top right"),
-          ("bl", "Bottom left"), ("br", "Bottom right")]
-LENGTHS = [(3.0, "The first 3 seconds"), (5.0, "The first 5 seconds"), (10.0, "The first 10 seconds"),
-           (0.0, "The whole time")]
+ZOOMS = [(1.0, tr("No zoom")), (1.25, "1.25×"), (1.5, "1.5×"), (2.0, "2×"), (3.0, "3×")]
+SIZES = [(0, tr("As it is")), (1440, tr("1440p at most")), (1080, tr("1080p at most")), (720, tr("720p at most"))]
+RATES = [(0, tr("As it is")), (60, tr("60 frames a second")), (30, tr("30 frames a second"))]
+CODECS = [("h264", tr("H.264: plays everywhere")), ("hevc", tr("HEVC: smaller, newer players")),
+          ("av1", tr("AV1: smallest, newest players"))]
+FADES = [(0.0, tr("No fade")), (0.3, tr("Short fade in and out")), (1.0, tr("Long fade in and out"))]
+PLACES = [("bottom", tr("At the bottom")), ("top", tr("At the top")), ("tl", tr("Top left")), ("tr", tr("Top right")),
+          ("bl", tr("Bottom left")), ("br", tr("Bottom right"))]
+LENGTHS = [(3.0, tr("The first 3 seconds")), (5.0, tr("The first 5 seconds")), (10.0, tr("The first 10 seconds")),
+           (0.0, tr("The whole time"))]
+CORNERS = [("tl", tr("Top left")), ("tr", tr("Top right")), ("bl", tr("Bottom left")), ("br", tr("Bottom right"))]
+PICTURES = tr("Pictures (*.png *.jpg *.jpeg *.webp *.bmp)")
 PART_VOLUMES = [25, 50, 75, 100, 150, 200]
-SOUND_FILES = "Sound (*.mp3 *.m4a *.aac *.wav *.flac *.ogg *.opus);;All files (*)"
-LABEL_W = 64
+SOUND_FILES = tr("Sound (*.mp3 *.m4a *.aac *.wav *.flac *.ogg *.opus);;All files (*)")
+# the editor's label column: wide enough for its words in the language in use
+LABEL_W = {"de": 84, "fr": 80, "es": 78, "pt-BR": 78}.get(i18n.code, 64)
+# and the side panel, a little wider for longer words
+INSPECTOR_W = {"de": 336, "fr": 336, "es": 328, "pt-BR": 328}.get(i18n.code, 312)
 
 
 def _combo(items, name: str) -> QComboBox:
-    c = QComboBox()
+    c = Combo()
     c.setAccessibleName(name)
     for v, text in items:
         c.addItem(text, v)
@@ -76,77 +83,94 @@ def _clock(t: float) -> str:
 class EditorExtras:
     # ================================================================ building (from Editor.__init__)
     def _build_parts(self, il):
-        """Under Start here / End here: split, leave out; the links come with Use the whole clip."""
-        row = QHBoxLayout()
-        row.setSpacing(6)
-        self.split_btn = button("Split here", None, "cut")
-        self.split_btn.clicked.connect(self.split_here)
-        self.drop_btn = button("Leave out", None, "hide")
-        self.drop_btn.clicked.connect(self.drop_part)
-        row.addWidget(self.split_btn)
-        row.addWidget(self.drop_btn)
-        il.addLayout(row)
+        """Under Mark In and Mark Out: how much is saved, and the ways back."""
         self.parts_note = theme.label("", "Caption", "dim")
         self.parts_note.setWordWrap(True)
         il.addWidget(self.parts_note)
-        self.join_btn = button("Join the parts again", "link")
-        self.join_btn.setToolTip("No splits: the part to save in one piece again")
-        self.join_btn.clicked.connect(self.join_parts)
-        self.timeline.partsChanged.connect(self._parts_changed)
-        self._seg_shown = -1
-        self._skip_to: float | None = None
+        row = QHBoxLayout()
+        row.setSpacing(14)
+        self.clear_btn = button(tr("Clear In and Out"), "link")
+        self.clear_btn.clicked.connect(lambda: self._moving() and self.tv.clear_marks())
+        self.over_btn = button(tr("Start over"), "link")
+        self.over_btn.setToolTip(tr("The whole clip again, in one piece: every cut, move and trim taken back "
+                                 "(Undo brings them back)"))
+        self.over_btn.clicked.connect(lambda: self._moving() and self.tv.start_over())
+        row.addWidget(self.clear_btn)
+        row.addWidget(self.over_btn)
+        row.addStretch(1)
+        il.addLayout(row)
 
     def _build_picture(self, il):
         """After Speed: smooth slow motion, the size, frame rate and format, then zoom, colour and text."""
-        self.smooth = QCheckBox("Smooth slow motion")
-        self.smooth.setToolTip("Makes frames in between, so slow motion doesn't stutter. Saving takes much longer.")
+        self.smooth = QCheckBox(tr("Smooth slow motion"))
+        self.smooth.setToolTip(tr("Makes frames in between, so slow motion doesn't stutter. Saving takes much longer."))
         self.smooth.toggled.connect(lambda _: self._edit_changed())
         self.smooth_row = labelled("", self.smooth, LABEL_W)
         il.addWidget(self.smooth_row)
-        self.size_box = _combo(SIZES, "Picture size")
-        self.size_box.setToolTip("Smaller pictures make smaller files; it's never made bigger than it is")
+        self.size_box = _combo(SIZES, tr("Picture size"))
+        self.size_box.setToolTip(tr("Smaller pictures make smaller files; it's never made bigger than it is"))
         self.size_box.activated.connect(lambda _: self._choice("export_short", int(self.size_box.currentData())))
-        self.rate_box = _combo(RATES, "Frame rate")
-        self.rate_box.setToolTip("Fewer frames a second make a smaller file; it's never more than it was recorded at")
+        self.rate_box = _combo(RATES, tr("Frame rate"))
+        self.rate_box.setToolTip(tr("Fewer frames a second make a smaller file; it's never more than it was recorded at"))
         self.rate_box.activated.connect(lambda _: self._choice("export_fps", int(self.rate_box.currentData())))
-        self.codec_box = _combo(CODECS, "Format")
-        self.codec_box.setToolTip("HEVC and AV1 look as good in a smaller file; older phones and programs may not "
-                                  "play them. Sites like YouTube take all three.")
+        self.codec_box = _combo(CODECS, tr("Format"))
+        self.codec_box.setToolTip(tr("HEVC and AV1 look as good in a smaller file; older phones and programs may not "
+                                  "play them. Sites like YouTube take all three."))
         self.codec_box.activated.connect(lambda _: self._choice("export_codec", self.codec_box.currentData()))
-        self.size_row = labelled("Size", self.size_box, LABEL_W)
-        self.rate_row = labelled("Frames", self.rate_box, LABEL_W)
-        self.codec_row = labelled("Format", self.codec_box, LABEL_W)
+        self.size_row = labelled(tr("Size"), self.size_box, LABEL_W)
+        self.rate_row = labelled(tr("Frames"), self.rate_box, LABEL_W)
+        self.codec_row = labelled(tr("Format"), self.codec_box, LABEL_W)
         for w in (self.size_row, self.rate_row, self.codec_row):
             il.addWidget(w)
         # zoom
-        self.zoom_fold = Fold("Zoom", self.s, "editor_fold_zoom")
-        self.zoom_box = _combo(ZOOMS, "Zoom")
-        self.zoom_box.setToolTip("Closer in on one part of the picture, for the whole part saved")
-        self.zoom_x = _slider(0, 100, 50, "Zoom: from the left to the right")
-        self.zoom_y = _slider(0, 100, 50, "Zoom: from the top to the bottom")
+        self.zoom_fold = Fold(tr("Zoom"), self.s, "editor_fold_zoom")
+        self.zoom_box = _combo(ZOOMS, tr("Zoom"))
+        self.zoom_box.setToolTip(tr("Closer in on one part of the picture, for the whole part saved"))
+        self.zoom_x = _slider(0, 100, 50, tr("Zoom: from the left to the right"))
+        self.zoom_y = _slider(0, 100, 50, tr("Zoom: from the top to the bottom"))
         self.zoom_box.currentIndexChanged.connect(lambda _: self._edit_changed())
         self.zoom_x.valueChanged.connect(lambda _: self._edit_changed())
         self.zoom_y.valueChanged.connect(lambda _: self._edit_changed())
-        self.zoom_x_row = labelled("Across", self.zoom_x, LABEL_W)
-        self.zoom_y_row = labelled("Down", self.zoom_y, LABEL_W)
-        for w in (labelled("Zoom", self.zoom_box, LABEL_W), self.zoom_x_row, self.zoom_y_row):
+        self.zoom_x_row = labelled(tr("Across"), self.zoom_x, LABEL_W)
+        self.zoom_y_row = labelled(tr("Down"), self.zoom_y, LABEL_W)
+        self.zoom_move = _combo(edits.ZOOM_MOVES, tr("How the zoom moves"))
+        self.zoom_move.setToolTip(tr("Closer the whole time, slowly closer from the start to the end, or closer in a "
+                                  "moment at a time you choose"))
+        self.zoom_move.currentIndexChanged.connect(self._zoom_move_changed)
+        self.zoom_at = 0.0
+        self.zoom_at_text = theme.label("0:00.0", "Body")
+        self.zoom_at_text.setFont(look.tabular("Body"))
+        self.zoom_at_btn = button(tr("At the playhead"), "ghost", "flag")
+        self.zoom_at_btn.setToolTip(tr("The zoom closes in where the playhead is now"))
+        self.zoom_at_btn.clicked.connect(self._zoom_at_here)
+        at_box = QWidget()
+        ab = QHBoxLayout(at_box)
+        ab.setContentsMargins(0, 0, 0, 0)
+        ab.setSpacing(8)
+        ab.addWidget(self.zoom_at_text)
+        ab.addWidget(self.zoom_at_btn)
+        ab.addStretch(1)
+        self.zoom_move_row = labelled(tr("Moves"), self.zoom_move, LABEL_W)
+        self.zoom_at_row = labelled(tr("When"), at_box, LABEL_W)
+        for w in (labelled(tr("Zoom"), self.zoom_box, LABEL_W), self.zoom_x_row, self.zoom_y_row, self.zoom_move_row,
+                  self.zoom_at_row):
             self.zoom_fold.lay.addWidget(w)
         il.addWidget(self.zoom_fold)
         # colour
-        self.colour_fold = Fold("Colour", self.s, "editor_fold_colour")
-        self.bright = _slider(-100, 100, 0, "Brightness")
-        self.contrast = _slider(-100, 100, 0, "Contrast")
-        self.sat = _slider(-100, 100, 0, "Colour strength")
-        for w, tip in ((self.bright, "Darker to the left, lighter to the right"),
-                       (self.contrast, "Flatter to the left, more contrast to the right"),
-                       (self.sat, "Greyer to the left, more colourful to the right")):
+        self.colour_fold = Fold(tr("Colour"), self.s, "editor_fold_colour")
+        self.bright = _slider(-100, 100, 0, tr("Brightness"))
+        self.contrast = _slider(-100, 100, 0, tr("Contrast"))
+        self.sat = _slider(-100, 100, 0, tr("Colour strength"))
+        for w, tip in ((self.bright, tr("Darker to the left, lighter to the right")),
+                       (self.contrast, tr("Flatter to the left, more contrast to the right")),
+                       (self.sat, tr("Greyer to the left, more colourful to the right"))):
             w.setToolTip(tip)
             w.valueChanged.connect(lambda _: self._edit_changed())
         self.lut_path = ""
-        self.lut_btn = button("Choose a look…", "ghost", "palette")
-        self.lut_btn.setToolTip("A colour look from a .cube file (a LUT), as colour graders and cameras make them")
+        self.lut_btn = button(tr("Choose a look…"), "ghost", "palette")
+        self.lut_btn.setToolTip(tr("A colour look from a .cube file (a LUT), as colour graders and cameras make them"))
         self.lut_btn.clicked.connect(self._choose_lut)
-        self.lut_clear = theme.icon_button("close", "No look", 12)
+        self.lut_clear = theme.icon_button("close", tr("No look"), 12)
         self.lut_clear.setFixedSize(24, 24)
         self.lut_clear.clicked.connect(lambda: (setattr(self, "lut_path", ""), self._edit_changed()))
         lut_row = QWidget()
@@ -155,40 +179,87 @@ class EditorExtras:
         lr.setSpacing(4)
         lr.addWidget(self.lut_btn, 1)
         lr.addWidget(self.lut_clear)
-        self.sharpen = QCheckBox("Sharper")
-        self.sharpen.setToolTip("Edges a little crisper: good for a picture made smaller")
+        self.sharpen = QCheckBox(tr("Sharper"))
+        self.sharpen.setToolTip(tr("Edges a little crisper: good for a picture made smaller"))
         self.sharpen.toggled.connect(lambda _: self._edit_changed())
-        self.colour_reset = button("As recorded", "link")
+        self.colour_reset = button(tr("As recorded"), "link")
         self.colour_reset.clicked.connect(self._colour_reset)
-        for w in (labelled("Light", self.bright, LABEL_W), labelled("Contrast", self.contrast, LABEL_W),
-                  labelled("Colour", self.sat, LABEL_W), labelled("Look", lut_row, LABEL_W),
+        for w in (labelled(tr("Brightness"), self.bright, LABEL_W), labelled(tr("Contrast"), self.contrast, LABEL_W),
+                  labelled(tr("Colour"), self.sat, LABEL_W), labelled(tr("Look"), lut_row, LABEL_W),
                   labelled("", self.sharpen, LABEL_W), self.colour_reset):
             self.colour_fold.lay.addWidget(w)
         il.addWidget(self.colour_fold)
         # text
-        self.text_fold = Fold("Text on the picture", self.s, "editor_fold_text")
+        self.text_fold = Fold(tr("Text on the picture"), self.s, "editor_fold_text")
         self.text_edit = QLineEdit()
-        self.text_edit.setPlaceholderText("A title, a name, a score…")
-        self.text_edit.setAccessibleName("Words on the picture")
+        self.text_edit.setPlaceholderText(tr("A title, a name, a score…"))
+        self.text_edit.setAccessibleName(tr("Words on the picture"))
         self.text_edit.setMaxLength(120)
         self.text_edit.setClearButtonEnabled(True)
         self.text_edit.textChanged.connect(lambda _: self._edit_changed())
-        self.text_where = _combo(PLACES, "Where the words are")
-        self.text_long = _combo(LENGTHS, "How long the words are shown")
+        self.text_where = _combo(PLACES, tr("Where the words are"))
+        self.text_long = _combo(LENGTHS, tr("How long the words are shown"))
         self.text_where.currentIndexChanged.connect(lambda _: self._edit_changed())
         self.text_long.currentIndexChanged.connect(lambda _: self._edit_changed())
-        for w in (labelled("Words", self.text_edit, LABEL_W), labelled("Where", self.text_where, LABEL_W),
-                  labelled("Shown", self.text_long, LABEL_W)):
+        for w in (labelled(tr("Words"), self.text_edit, LABEL_W), labelled(tr("Where"), self.text_where, LABEL_W),
+                  labelled(tr("Shown"), self.text_long, LABEL_W)):
             self.text_fold.lay.addWidget(w)
         il.addWidget(self.text_fold)
         self._text_shown = None
+        # parts hidden
+        self.hide_boxes: list[list] = []
+        self.hide_fold = Fold(tr("Hide parts of the picture"), self.s, "editor_fold_hide")
+        self.hide_fold.toggled.connect(lambda _: self._hide_editing())
+        self.hide_note = theme.label(tr("A name, a chat, a notification: drag a box on the picture to move it, a corner to "
+                                     "size it. The whole picture shows while this is open."), "Caption", "dim")
+        self.hide_note.setWordWrap(True)
+        self.hide_add = button(tr("Add a box"), "ghost", "add")
+        self.hide_add.clicked.connect(self._hide_add)
+        self.hide_style = _combo(edits.HIDE_STYLES, tr("How the box hides"))
+        self.hide_style.currentIndexChanged.connect(self._hide_style)
+        self.hide_remove = button(tr("Remove this box"), "link")
+        self.hide_remove.clicked.connect(self._hide_remove)
+        self.hide_style_row = labelled(tr("Hidden"), self.hide_style, LABEL_W)
+        self.hide_fold.lay.addWidget(self.hide_note)
+        self.hide_fold.lay.addWidget(self.hide_add, 0, Qt.AlignmentFlag.AlignLeft)
+        self.hide_fold.lay.addWidget(self.hide_style_row)
+        self.hide_fold.lay.addWidget(self.hide_remove, 0, Qt.AlignmentFlag.AlignLeft)
+        il.addWidget(self.hide_fold)
+        # a picture on top
+        self.logo_path = ""
+        self._logo_pix: tuple[str, QPixmap] | None = None
+        self.logo_fold = Fold(tr("A picture on top"), self.s, "editor_fold_logo")
+        self.logo_btn = button(tr("Choose a picture…"), "ghost", "image")
+        self.logo_btn.setToolTip(tr("A logo or a watermark: PNG keeps its see-through parts"))
+        self.logo_btn.clicked.connect(self._choose_logo)
+        self.logo_clear = theme.icon_button("close", tr("No picture"), 12)
+        self.logo_clear.setFixedSize(24, 24)
+        self.logo_clear.clicked.connect(lambda: (setattr(self, "logo_path", ""), self._edit_changed()))
+        logo_row = QWidget()
+        lr = QHBoxLayout(logo_row)
+        lr.setContentsMargins(0, 0, 0, 0)
+        lr.setSpacing(4)
+        lr.addWidget(self.logo_btn, 1)
+        lr.addWidget(self.logo_clear)
+        self.logo_where = _combo(CORNERS, tr("Where the picture is"))
+        self.logo_size = _slider(5, 40, 15, tr("How big the picture is"))
+        self.logo_size.setToolTip(tr("Its width, as a share of the video's"))
+        self.logo_strength = _slider(20, 100, 90, tr("How solid the picture is"))
+        self.logo_strength.setToolTip(tr("Fainter to the left, solid to the right"))
+        for w in (self.logo_where, self.logo_size, self.logo_strength):
+            (w.currentIndexChanged if isinstance(w, QComboBox) else w.valueChanged).connect(lambda _: self._edit_changed())
+        self.logo_rows = [labelled(tr("Where"), self.logo_where, LABEL_W), labelled(tr("Size"), self.logo_size, LABEL_W),
+                          labelled(tr("Solid"), self.logo_strength, LABEL_W)]
+        for w in (labelled(tr("Picture"), logo_row, LABEL_W), *self.logo_rows):
+            self.logo_fold.lay.addWidget(w)
+        il.addWidget(self.logo_fold)
 
     def _build_sound(self, il):
         """Under the sound choice: as loud as videos online, and fades."""
         row = QHBoxLayout()
         row.setSpacing(8)
-        lab = theme.label("As loud as videos online", "Body")
-        self.loud = ToggleSwitch(checked=bool(self.s["export_loud"]), name="As loud as videos online")
+        lab = theme.label(tr("As loud as videos online"), "Body")
+        self.loud = ToggleSwitch(checked=bool(self.s["export_loud"]), name=tr("As loud as videos online"))
         self.loud.toggled.connect(lambda on: self._choice("export_loud", bool(on)))
         row.addWidget(lab, 1)
         row.addWidget(self.loud)
@@ -196,11 +267,11 @@ class EditorExtras:
         self.loud_note = theme.label("", "Caption", "dim")
         self.loud_note.setWordWrap(True)
         il.addWidget(self.loud_note)
-        self.fade_box = _combo(FADES, "Fade")
-        self.fade_box.setToolTip("The sound fades in at the start and out at the end")
+        self.fade_box = _combo(FADES, tr("Fade"))
+        self.fade_box.setToolTip(tr("The sound fades in at the start and out at the end"))
         self.fade_box.activated.connect(lambda _: self._choice("export_fade", float(self.fade_box.currentData())))
-        il.addWidget(labelled("Fade", self.fade_box, LABEL_W))
-        self.fade_picture = QCheckBox("The picture fades from and to black too")
+        il.addWidget(labelled(tr("Fade"), self.fade_box, LABEL_W))
+        self.fade_picture = QCheckBox(tr("The picture fades from and to black too"))
         self.fade_picture.toggled.connect(lambda on: self._choice("export_fade_picture", bool(on)))
         self.fade_picture_row = labelled("", self.fade_picture, LABEL_W)
         il.addWidget(self.fade_picture_row)
@@ -213,23 +284,23 @@ class EditorExtras:
         self.caption_lang = ""
         self._caps_then_make = False
         self._caps_for = ""
-        self.caps_fold = Fold("Captions", self.s, "editor_fold_captions")
+        self.caps_fold = Fold(tr("Captions"), self.s, "editor_fold_captions")
         cl = self.caps_fold.lay
         # none yet
         self.caps_make_box = QWidget()
         mk = QVBoxLayout(self.caps_make_box)
         mk.setContentsMargins(0, 0, 0, 0)
         mk.setSpacing(8)
-        intro = theme.label("What's said in the part to save, written down here on this PC.", "Caption", "dim")
+        intro = theme.label(tr("What's said in the part to save, written down here on this PC."), "Caption", "dim")
         intro.setWordWrap(True)
         mk.addWidget(intro)
-        self.caps_track = QComboBox()
-        self.caps_track.setAccessibleName("The track with the speech")
-        self.caps_track_row = labelled("From", self.caps_track, LABEL_W)
+        self.caps_track = Combo()
+        self.caps_track.setAccessibleName(tr("The track with the speech"))
+        self.caps_track_row = labelled(tr("From"), self.caps_track, LABEL_W)
         mk.addWidget(self.caps_track_row)
-        self.caps_lang = _combo(speech.LANGUAGES, "Language spoken")
-        mk.addWidget(labelled("Language", self.caps_lang, LABEL_W))
-        self.caps_make = button("Make captions", None, "captions")
+        self.caps_lang = _combo(speech.LANGUAGES, tr("Language spoken"))
+        mk.addWidget(labelled(tr("Language"), self.caps_lang, LABEL_W))
+        self.caps_make = button(tr("Make captions"), None, "captions")
         self.caps_make.clicked.connect(self._make_captions)
         mk.addWidget(self.caps_make)
         cl.addWidget(self.caps_make_box)
@@ -243,7 +314,7 @@ class EditorExtras:
         self.caps_bar.setTextVisible(False)
         self.caps_bar.setFixedHeight(4)
         self.caps_busy_text = theme.label("", "Caption", "dim")
-        self.caps_cancel = button("Cancel", "link")
+        self.caps_cancel = button(tr("Cancel"), "link")
         self.caps_cancel.clicked.connect(self.speech.cancel)
         bz.addWidget(self.caps_bar)
         bz.addWidget(self.caps_busy_text)
@@ -256,19 +327,19 @@ class EditorExtras:
         hv.setSpacing(8)
         self.caps_summary = theme.label("", "Body")
         hv.addWidget(self.caps_summary)
-        self.caps_mode = Segmented(["In the file", "On the picture"])
-        self.caps_mode.setAccessibleName("Where the captions go")
-        self.caps_mode.setToolTip("In the file: a captions track viewers turn on or off (YouTube, VLC, phones).\n"
-                                  "On the picture: always seen, also where captions aren't shown (Discord, X).")
+        self.caps_mode = Segmented([tr("In the file"), tr("On the picture")])
+        self.caps_mode.setAccessibleName(tr("Where the captions go"))
+        self.caps_mode.setToolTip(tr("In the file: a captions track viewers turn on or off (YouTube, VLC, phones).\n"
+                                  "On the picture: always seen, also where captions aren't shown (Discord, X)."))
         self.caps_mode.set_current(1 if self.s["captions_burn"] else 0, animate=False)
         self.caps_mode.changed.connect(lambda i: self._choice("captions_burn", i == 1))
         hv.addWidget(self.caps_mode)
         brow = QHBoxLayout()
         brow.setSpacing(6)
-        self.caps_edit = button("Edit the words", "ghost", "edit")
+        self.caps_edit = button(tr("Edit the words"), "ghost", "edit")
         self.caps_edit.clicked.connect(self._edit_captions)
-        self.caps_remove = button("Remove", "ghost", "delete")
-        self.caps_remove.setToolTip("Takes the captions away from this clip")
+        self.caps_remove = button(tr("Remove"), "ghost", "delete")
+        self.caps_remove.setToolTip(tr("Takes the captions away from this clip"))
         self.caps_remove.clicked.connect(self._remove_captions)
         brow.addWidget(self.caps_edit)
         brow.addWidget(self.caps_remove)
@@ -283,13 +354,13 @@ class EditorExtras:
 
     def _frame_button(self) -> QToolButton:
         """In the transport: this frame as a picture, or as the clip's card."""
-        b = theme.icon_button("camera", "This frame", 16)
+        b = theme.icon_button("camera", tr("This frame"), 16)
         b.setStyleSheet("QToolButton::menu-indicator { image: none; width: 0px; }")
         m = QMenu(b)
-        self.frame_save_act = m.addAction(theme.icon("save"), "Save this frame as a picture")
+        self.frame_save_act = m.addAction(theme.icon("save"), tr("Save this frame as a picture"))
         self.frame_save_act.triggered.connect(self.save_frame)
-        self.frame_cover_act = m.addAction(theme.icon("image"), "Use it as the clip's picture")
-        self.frame_cover_act.setToolTip("The clip's card in Clips shows this frame")
+        self.frame_cover_act = m.addAction(theme.icon("image"), tr("Use it as the clip's picture"))
+        self.frame_cover_act.setToolTip(tr("The clip's card in Clips shows this frame"))
         self.frame_cover_act.triggered.connect(self.use_as_cover)
         b.setMenu(m)
         b.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
@@ -304,10 +375,16 @@ class EditorExtras:
                      (self.text_long, 3.0), (self.smooth, False)):
             _set(w, v)
         self.lut_path = ""
+        for w, v in ((self.zoom_move, ""), (self.logo_where, "br"), (self.logo_size, 15), (self.logo_strength, 90)):
+            _set(w, v)
+        self.zoom_at = 0.0
+        self.hide_boxes.clear()
+        if getattr(self, "pic_overlay", None) is not None:
+            self.pic_overlay.current = -1
+        self.logo_path = ""
         self._music_aid = None
         self._text_shown = None
         self._skip_to = None
-        self._seg_shown = -1
         caps = getattr(item, "captions", None) or {}
         self.caption_lines = [list(x) for x in (caps.get("lines") or []) if len(x) == 3]
         self.caption_lang = str(caps.get("lang") or "")
@@ -316,7 +393,7 @@ class EditorExtras:
         self.caps_track.blockSignals(True)
         self.caps_track.clear()
         for i, t in enumerate(titles):
-            self.caps_track.addItem(t, i)
+            self.caps_track.addItem(i18n.name(t), i)
         want = caps.get("track")
         if not isinstance(want, int) or not 0 <= want < len(titles):
             want = titles.index("Microphone") if "Microphone" in titles else 0
@@ -348,9 +425,8 @@ class EditorExtras:
     # ================================================================ state
     def _edit(self) -> edits.Edit:
         """Everything changed, for the save."""
-        tl = self.timeline
         e = edits.Edit()
-        e.keep = tl.kept_parts()
+        e.keep = self.seq.parts()
         e.fx = self.mixer.export_fx(self.sound.currentData() == "heard")
         e.music = self.mixer.edit_music()
         e.loud = self.loud.isChecked() and self.preset != "gif"
@@ -358,6 +434,13 @@ class EditorExtras:
         e.fade_picture = self.fade_picture.isChecked() and e.fade > 0
         z = float(self.zoom_box.currentData() or 1.0)
         e.zoom = (z, self.zoom_x.value() / 100, self.zoom_y.value() / 100) if z > 1 else None
+        e.zoom_move = (self.zoom_move.currentData() or "") if e.zoom else ""
+        e.zoom_at = self.zoom_at
+        e.hide = [tuple(b) for b in self.hide_boxes]
+        if self.logo_path and os.path.exists(self.logo_path):
+            e.logo = edits.Logo(self.logo_path, self.logo_where.currentData() or "br", self.logo_size.value() / 100,
+                                self.logo_strength.value() / 100)
+        e.follow = self._follow_part()
         e.bright, e.contrast, e.sat = self.bright.value(), self.contrast.value(), self.sat.value()
         e.lut = self.lut_path if self.lut_path and os.path.exists(self.lut_path) else ""
         e.sharpen = self.sharpen.isChecked()
@@ -388,116 +471,233 @@ class EditorExtras:
         self.codec_row.setVisible(p == "high" or (p == "share" and tgt.key == "youtube"))
         self.smooth_row.setVisible(not copy and not audio and float(self.speed.currentData() or 1.0) < 1)
         pic = not copy and not audio and self.item is not None and self.item.kind not in ("screenshot", "audio")
-        for f in (self.zoom_fold, self.colour_fold, self.text_fold):
+        for f in (self.zoom_fold, self.colour_fold, self.text_fold, self.hide_fold, self.logo_fold):
             f.setEnabled(pic)
-            f.setToolTip("" if pic else "Same quality keeps the picture as it was recorded: choose High quality, "
-                                        "For sharing or GIF to change it" if copy else "")
+            f.setToolTip("" if pic else tr("Same quality keeps the picture as it was recorded: choose High quality, "
+                                        "For sharing or GIF to change it") if copy else "")
         zoomed = float(self.zoom_box.currentData() or 1.0) > 1
         self.zoom_x_row.setVisible(zoomed)
         self.zoom_y_row.setVisible(zoomed)
+        self.zoom_move_row.setVisible(zoomed)
+        self.zoom_at_row.setVisible(zoomed and self.zoom_move.currentData() == "at")
+        self.zoom_at_text.setText(_clock(self.zoom_at))
+        cur = getattr(self, "pic_overlay", None)
+        chosen = cur.current if cur is not None and 0 <= cur.current < len(self.hide_boxes) else -1
+        self.hide_style_row.setVisible(chosen >= 0)
+        self.hide_remove.setVisible(chosen >= 0)
+        self.hide_add.setText(tr("Add a box") if not self.hide_boxes else tr("Add another box"))
+        self.hide_fold.head.setText(tr("Hide parts of the picture ({count})", count=len(self.hide_boxes)) if self.hide_boxes else
+                                    tr("Hide parts of the picture"))
+        has_logo = bool(self.logo_path)
+        for w in self.logo_rows:
+            w.setVisible(has_logo)
+        self.logo_clear.setVisible(has_logo)
+        self.logo_btn.setText(Path(self.logo_path).name if has_logo else tr("Choose a picture…"))
         self.lut_clear.setVisible(bool(self.lut_path))
-        self.lut_btn.setText(Path(self.lut_path).stem if self.lut_path else "Choose a look…")
+        self.lut_btn.setText(Path(self.lut_path).stem if self.lut_path else tr("Choose a look…"))
         self.colour_reset.setVisible(bool(self.bright.value() or self.contrast.value() or self.sat.value() or
                                           self.lut_path or self.sharpen.isChecked()))
         self.loud.setEnabled(not gif)
         target = edits.LOUD_SOUND if audio else edits.LOUD_VIDEO
-        self.loud_note.setText(f"Evened out to {target:g} LUFS, the loudness " +
-                               ("podcasts and music sites use." if audio else "YouTube, Discord and most sites use."))
+        self.loud_note.setText(tr("Evened out to {target:g} LUFS, the loudness ", target=target) +
+                               (tr("podcasts and music sites use.") if audio else tr("YouTube, Discord and most sites use.")))
         self.loud_note.setVisible(self.loud.isChecked() and not gif)
         fade = float(self.fade_box.currentData() or 0.0) > 0
         self.fade_picture_row.setVisible(fade and not copy and not audio)
 
-    # ================================================================ parts
-    def split_here(self):
-        if self.view is not None and self.timeline.duration and self.item and self.item.kind != "screenshot":
-            if not self.timeline.split_at(self.view.time):
-                self.notify("Move the playhead away from the ends and the other splits to split here.", "warn")
-
-    def drop_part(self):
-        if self.view is None or not self.timeline.duration:
-            return
-        why = self.timeline.toggle_drop(self.timeline.seg_at(self.view.time))
-        if why:
-            self.notify(why, "warn")
-
-    def join_parts(self):
-        self.timeline.join_parts()
-
-    def _parts_changed(self):
-        self._seg_shown = -1
-        self._parts_ui()
-        self._range_changed(self.timeline.a, self.timeline.b)
-
+    # ================================================================ the pieces
     def _parts_ui(self):
-        tl = self.timeline
-        segs = tl.segments()
-        n = len(segs)
-        i = min(tl.seg_at(tl.pos), n - 1)
-        out = n > 1 and i in tl.dropped
-        self.drop_btn.setText("Keep this part" if out else "Leave out")
-        theme.set_button_icon(self.drop_btn, "eye" if out else "hide")
-        self.drop_btn.setEnabled(n > 1)
-        self.join_btn.setVisible(n > 1)
-        if n > 1:
-            gone = len(tl.dropped)
-            self.parts_note.setText(f"{n} parts" + (f", {gone} left out" if gone else "") +
-                                    ". Underlined: the part at the playhead.")
-        self.parts_note.setVisible(n > 1)
+        """Under Mark In and Mark Out: how long the part saved is, the pieces, and the ways back."""
+        seq = self.seq
+        n = len(seq.pieces)
+        moving = self.item is not None and self.item.kind != "screenshot" and n > 0
+        text = ""
+        if moving:
+            gone = sum(1 for p in seq.pieces if not p.on)
+            bits = [tr("{out_length:.1f} s saved", out_length=seq.out_length())]
+            if n > 1:
+                bits.append(trn("{n} piece", "{n} pieces", n) + (tr(", {gone} left out", gone=gone) if gone else ""))
+            text = "  \u00b7  ".join(bits)
+        self.parts_note.setText(text)
+        self.parts_note.setVisible(bool(text))
+        self.clear_btn.setVisible(moving and seq.has_range())
+        self.over_btn.setVisible(moving and not seq.is_whole())
 
     def _extras_tick(self, t: float):
-        """As the clip plays: past the parts left out, the text when it's shown, which part the playhead is in."""
-        tl = self.timeline
-        if self.view is not None and not self.view.paused:
-            to = tl.skip_from(t)
-            if to is not None:
-                if self._skip_to is None or abs(self._skip_to - to) > 0.01:
-                    self._skip_to = to
-                    self.view.seek(to)
-            else:
-                self._skip_to = None
-        i = tl.seg_at(t)
-        if i != self._seg_shown:
-            self._seg_shown = i
-            self._parts_ui()
+        """As the clip plays: the text on the picture while it's shown, a zoom or crop that moves."""
         self._preview_text(t)
+        if getattr(self, "_pic_moves", False):
+            self._crop_preview(moving=True)
 
-    def _dropped_spans(self) -> list[tuple[float, float]]:
-        return [(a, b) for a, b, d in self.timeline.segments() if d]
+    # ================================================================ zoom that moves; parts hidden; a picture on top
+    def _zoom_move_changed(self, _i=0):
+        if self.zoom_move.currentData() == "at" and not self.zoom_at:
+            self._zoom_at_here()
+            return
+        self._edit_changed()
+
+    def _zoom_at_here(self):
+        t = self.view.time if self.view is not None else 0.0
+        out = self.seq.to_out(t) if self.seq.pieces else t
+        self.zoom_at = max(0.0, float(out or 0.0))
+        self._edit_changed()
+
+    def _hide_editing(self):
+        self._edit_changed()
+        self._crop_preview()
+
+    def _hide_add(self):
+        n = len(self.hide_boxes)
+        style = self.hide_style.currentData() or "blur"
+        self.hide_boxes.append([0.35 + 0.04 * (n % 5), 0.35 + 0.04 * (n % 5), 0.3, 0.2, style])
+        if not self.hide_fold.is_open:
+            self.hide_fold.set_open(True)
+        if getattr(self, "pic_overlay", None) is not None:
+            self.pic_overlay.current = len(self.hide_boxes) - 1
+        self._hide_chosen(len(self.hide_boxes) - 1)
+
+    def _hide_chosen(self, i: int):
+        if 0 <= i < len(self.hide_boxes):
+            _set(self.hide_style, self.hide_boxes[i][4])
+        self._edit_changed()
+        self._crop_preview()
+
+    def _hide_style(self, _i=0):
+        ov = getattr(self, "pic_overlay", None)
+        i = ov.current if ov is not None else -1
+        if 0 <= i < len(self.hide_boxes):
+            self.hide_boxes[i][4] = self.hide_style.currentData() or "blur"
+            self._edit_changed()
+
+    def _hide_remove(self):
+        ov = getattr(self, "pic_overlay", None)
+        i = ov.current if ov is not None else -1
+        if 0 <= i < len(self.hide_boxes):
+            del self.hide_boxes[i]
+            ov.current = min(i, len(self.hide_boxes) - 1)
+            self._hide_chosen(ov.current)
+
+    def _choose_logo(self):
+        start = str(Path(self.logo_path).parent) if self.logo_path else \
+            QStandardPaths.writableLocation(QStandardPaths.StandardLocation.PicturesLocation)
+        path, _ = QFileDialog.getOpenFileName(self.window(), tr("A picture on top"), start, PICTURES)
+        if path:
+            if QPixmap(path).isNull():
+                self.notify(tr("That picture can't be opened."), "bad")
+                return
+            self.logo_path = path
+            self._edit_changed()
+
+    def _play_from(self, t: float):
+        if self.view is not None:
+            self._shuttle_reset()
+            self._seek(t)
+            self.view.set_paused(False)
+
+    def _duplicate(self, uids: list[int]):
+        """Copies of the pieces, right after the last of them, selected."""
+        seq, tv = self.seq, self.tv
+        to = max(seq.by_uid(u) for u in uids) + 1
+
+        def go():
+            tv.sel = set(seq.duplicate(uids, to))
+        tv.do(tr("Duplicate"), go)
+
+    def _piece_menu(self, lane, i: int, t: float, where):
+        """A piece right-clicked in the timeline (on the music's lane: the music's menu)."""
+        if i < 0:
+            if self.mixer.music_row is not None:
+                self._music_menu(self.mixer.music_row, where)
+            return
+        tv, seq = self.tv, self.seq
+        if not 0 <= i < len(seq.pieces):
+            return
+        piece = seq.pieces[i]
+        uids = [p.uid for p in seq.pieces if p.uid in tv.sel] if piece.uid in tv.sel else [piece.uid]
+        n = len(uids)
+        idx = sorted(seq.by_uid(u) for u in uids)
+        rest = len(seq.pieces) - n
+        keys = lambda k: hotkeys.tip(self.s, k)     # noqa: E731
+        m = QMenu(self)
+        m.setToolTipsVisible(True)
+
+        def add(ic: str, text: str, key: str, fn, enabled: bool = True):
+            act = m.addAction(tl.icon(ic), text + (f"\t{keys(key)}" if key and keys(key) else ""))
+            act.setEnabled(enabled)
+            act.triggered.connect(lambda _=False: fn())
+            return act
+
+        head = m.addAction(tr("From {short} to {short2} of the recording", short=tl.short(piece.a), short2=tl.short(piece.b)) if n == 1
+                           else tr("{n} pieces selected", n=n))
+        head.setEnabled(False)
+        add("cut", tr("Cut here"), "key_split", lambda: tv.cut_here(t))
+        m.addSeparator()
+        back = not all(seq.pieces[j].on for j in idx)
+        add("eye" if back else "hide", (tr("Keep it again") if n == 1 else tr("Keep them again")) if back else tr("Leave out"),
+            "key_drop_part", tv.leave_out)
+        add("delete", tr("Delete") if n == 1 else tr("Delete {n} pieces", n=n), "key_ripple_delete", tv.delete_selected, rest > 0)
+        add("copy", tr("Duplicate"), "", lambda: self._duplicate(uids))
+        add("left", tr("Move to the start"), "", lambda: tv.do(tr("Move"), lambda: seq.move(uids, 0)), idx != list(range(n)))
+        add("right", tr("Move to the end"), "", lambda: tv.do(tr("Move"), lambda: seq.move(uids, rest)),
+            idx != list(range(rest, len(seq.pieces))))
+        m.addSeparator()
+        add("mark_in", tr("Mark In and Out around it") if n == 1 else tr("Mark In and Out around them"), "key_mark_piece",
+            tv.mark_piece)
+        add("play", tr("Play it"), "", lambda: self._play_from(seq.span(idx[0])[0]))
+        marks = [x for x in tv.markers if piece.a - 1e-3 <= x <= piece.b + 1e-3]
+        if marks:
+            add("flag", tr("Remove its marker") if len(marks) == 1 else tr("Remove its {count} markers", count=len(marks)), "",
+                lambda: self.remove_markers(piece.a, piece.b))
+        row = next((r for r in self.mixer.rows if r.lane is lane), None)
+        if row is not None and n == 1 and len(seq.pieces) > 1:
+            m.addSeparator()
+            self._part_items(m, row, piece.a, piece.b, True)
+        m.exec(where)
 
     # ================================================================ the tracks' menus
+    def _track_change(self, row, fx, what: str):
+        """A change in a track, which Undo can take back."""
+        before = self.tv.state()
+        row.set_fx(fx)
+        self.tv.commit(before, what)
+
+    def _part_items(self, m: QMenu, row, a: float, b: float, named: bool):
+        """A piece of a track silenced, or turned up or down (a…b: where it is in the recording)."""
+        from .clips_page import part_gain, with_part
+        g = part_gain(row.fx, a, b)
+        sil = m.addAction(theme.icon("mute"), tr("Silence {title} in this piece", title=row.title) if named else tr("Silence this piece"))
+        sil.setCheckable(True)
+        sil.setChecked(g <= 0)
+        sil.triggered.connect(lambda on: self._track_change(row, with_part(row.fx, a, b, 0.0 if on else 1.0),
+                                                            tr("Silence a piece") if on else tr("Sound back in a piece")))
+        sub = m.addMenu(theme.icon("volume"), tr("{title}'s volume in this piece", title=row.title) if named else tr("This piece's volume"))
+        grp = QActionGroup(sub)
+        for pct in PART_VOLUMES:
+            act = sub.addAction(f"{pct} %" + (tr("  (as recorded)") if pct == 100 else ""))
+            act.setCheckable(True)
+            act.setChecked(abs(g * 100 - pct) < 0.5)
+            grp.addAction(act)
+            act.triggered.connect(lambda _=False, v=pct: self._track_change(row, with_part(row.fx, a, b, v / 100),
+                                                                            tr("A piece's volume")))
+
     def _row_menu(self, row):
         if row.role == "music":
             self._music_menu(row)
             return
-        from .clips_page import part_gain, with_part
         m = QMenu(self)
         m.setToolTipsVisible(True)
-        tl = self.timeline
-        t = self.view.time if self.view else 0.0
-        segs = tl.segments()
-        a, b, _d = segs[min(tl.seg_at(t), len(segs) - 1)]
-        if len(segs) > 1:
-            head = m.addAction(f"The part at the playhead, {_clock(a)} – {_clock(b)}")
+        seq = self.seq
+        i = seq.index_at(self.tv.pos) if seq.pieces else -1
+        if len(seq.pieces) > 1 and i >= 0:
+            p = seq.pieces[i]
+            head = m.addAction(tr("The piece at the playhead: {short} to {short2} of the recording", short=tl.short(p.a), short2=tl.short(p.b)))
             head.setEnabled(False)
-            g = part_gain(row.fx, a, b)
-            sil = m.addAction(theme.icon("mute"), "Silence this part")
-            sil.setCheckable(True)
-            sil.setChecked(g <= 0)
-            sil.triggered.connect(lambda on: row.set_fx(with_part(row.fx, a, b, 0.0 if on else 1.0)))
-            sub = m.addMenu(theme.icon("volume"), "This part's volume")
-            grp = QActionGroup(sub)
-            for pct in PART_VOLUMES:
-                act = sub.addAction(f"{pct} %" + ("  (as recorded)" if pct == 100 else ""))
-                act.setCheckable(True)
-                act.setChecked(abs(g * 100 - pct) < 0.5)
-                grp.addAction(act)
-                act.triggered.connect(lambda _=False, v=pct: row.set_fx(with_part(row.fx, a, b, v / 100)))
+            self._part_items(m, row, p.a, p.b, False)
         else:
-            hint = m.addAction(theme.icon("cut"), f"Split the clip first ({hotkeys.tip(self.s, 'key_split')}) to "
-                                                  "silence or turn down a part")
+            hint = m.addAction(theme.icon("cut"), tr("Cut the clip first ({tip}) to silence or turn down a piece", tip=hotkeys.tip(self.s, 'key_split')))
             hint.setEnabled(False)
         m.addSeparator()
-        clean = m.addMenu(theme.icon("equalizer"), "Clean up")
+        clean = m.addMenu(theme.icon("equalizer"), tr("Clean up"))
         clean.setToolTipsVisible(True)
         for key, name, text in edits.CLEAN:
             act = clean.addAction(name)
@@ -506,13 +706,14 @@ class EditorExtras:
             act.setToolTip(text)
             act.triggered.connect(lambda on, k=key: self._clean(row, k, on))
         off = row.fx.offset
-        mv = m.addAction(theme.icon("stopwatch"), "Move in time…" + (
-            f"  ({abs(off) * 1000:.0f} ms {'later' if off > 0 else 'earlier'})" if off else ""))
+        mv = m.addAction(theme.icon("stopwatch"), tr("Move in time…") + (
+            (tr("  ({ms:.0f} ms later)", ms=off * 1000) if off > 0 else tr("  ({ms:.0f} ms earlier)", ms=-off * 1000))
+            if off else ""))
         mv.triggered.connect(lambda: self._offset(row))
         m.addSeparator()
-        back = m.addAction(theme.icon("undo"), "Back as recorded")
+        back = m.addAction(theme.icon("undo"), tr("Back as recorded"))
         back.setEnabled(not row.fx.is_default())
-        back.triggered.connect(lambda: row.set_fx(edits.TrackFx()))
+        back.triggered.connect(lambda: self._track_change(row, edits.TrackFx(), tr("Back as recorded")))
         m.exec(row.more.mapToGlobal(QPoint(0, row.more.height())))
 
     def _clean(self, row, key: str, on: bool):
@@ -522,20 +723,23 @@ class EditorExtras:
                 keys = [k for k in keys if k not in ("strong", "light")]
             keys.append(key)
         order = [k for k, _n, _t in edits.CLEAN]
-        row.set_fx(_replace(row.fx, clean=sorted(keys, key=order.index)))
+        self._track_change(row, _replace(row.fx, clean=sorted(keys, key=order.index)), tr("Clean up"))
 
     def _offset(self, row):
         was = row.fx
-        d = OffsetDialog(self.window(), row.title, was.offset, toggle=lambda: self.view and self.view.toggle())
+        before = self.tv.state()
+        d = OffsetDialog(self.window(), row.title, was.offset, toggle=self._toggle)
         d.moved.connect(lambda s: row.set_fx(_replace(row.fx, offset=s)))
-        if not d.exec():
+        if d.exec():
+            self.tv.commit(before, tr("Move in time"))
+        else:
             row.set_fx(was)
 
     # ================================================================ music
     def _add_music(self):
         start = self.s["editor_music_dir"] or QStandardPaths.writableLocation(
             QStandardPaths.StandardLocation.MusicLocation)
-        path, _ = QFileDialog.getOpenFileName(self.window(), "Music under the clip", start, SOUND_FILES)
+        path, _ = QFileDialog.getOpenFileName(self.window(), tr("Music under the clip"), start, SOUND_FILES)
         if not path:
             return
         path = os.path.normpath(path)
@@ -544,8 +748,8 @@ class EditorExtras:
         self.mixer.set_music(path, emit=False)
         if self.view is not None:
             self._music_aid = self.view.add_audio(path)
-        self.mixer.set_span(self.timeline.duration, self.timeline.a, self.timeline.b, self._dropped_spans())
         self.mixer._changed()
+        self._timeline_ui()
         if old is not None and old != self._music_aid and self.view is not None:
             self._sound_apply.stop()
             self._sound_changed()               # the mix with the new song first, then the old one goes
@@ -565,36 +769,34 @@ class EditorExtras:
         if self.view is not None and aid is not None:
             self.view.remove_audio(aid)
 
-    def _music_menu(self, row):
+    def _music_menu(self, row, where=None):
         mu = self.mixer.music
         if mu is None:
             return
         m = QMenu(self)
-        tl = self.timeline
-        t = self.view.time if self.view else 0.0
-        here = edits.to_output(edits.kept(tl.a, tl.b, tl.kept_parts()), t)
-        at_start = m.addAction("Start it with the part")
+        here = self.seq.to_out(self.tv.pos) if self.seq.pieces else None
+        at_start = m.addAction(tr("Start it with the part"))
         at_start.setCheckable(True)
         at_start.setChecked(mu.start <= 0)
         at_start.triggered.connect(lambda: self.mixer.set_music_options(start=0.0))
-        at_here = m.addAction("Start it here, at the playhead" + (f"  ({_clock(here)} in)" if here else ""))
+        at_here = m.addAction(tr("Start it here, at the playhead") + (tr("  ({clock} in)", clock=_clock(here)) if here else ""))
         at_here.setCheckable(True)
         at_here.setChecked(mu.start > 0)
         at_here.setEnabled(bool(here))
         at_here.triggered.connect(lambda: self.mixer.set_music_options(start=float(here or 0.0)))
-        fade = m.addAction("Fade it out at the end")
+        fade = m.addAction(tr("Fade it out at the end"))
         fade.setCheckable(True)
         fade.setChecked(mu.fade)
         fade.triggered.connect(lambda on: self.mixer.set_music_options(fade=bool(on)))
         m.addSeparator()
-        m.addAction(theme.icon("replace"), "Another song…").triggered.connect(self._add_music)
-        m.addAction(theme.icon("delete"), "Remove the music").triggered.connect(self._remove_music)
-        m.exec(row.more.mapToGlobal(QPoint(0, row.more.height())))
+        m.addAction(theme.icon("replace"), tr("Another song…")).triggered.connect(self._add_music)
+        m.addAction(theme.icon("delete"), tr("Remove the music")).triggered.connect(self._remove_music)
+        m.exec(where if where is not None else row.more.mapToGlobal(QPoint(0, row.more.height())))
 
     # ================================================================ the picture
     def _choose_lut(self):
         start = str(Path(self.lut_path).parent) if self.lut_path else (self.s["editor_lut_dir"] or "")
-        path, _ = QFileDialog.getOpenFileName(self.window(), "A colour look", start, "Colour looks (*.cube)")
+        path, _ = QFileDialog.getOpenFileName(self.window(), tr("A colour look"), start, tr("Colour looks (*.cube)"))
         if path:
             self.lut_path = os.path.normpath(path)
             self.s.set("editor_lut_dir", str(Path(path).parent))
@@ -614,6 +816,11 @@ class EditorExtras:
         it = self.item
         pic = it is not None and it.kind not in ("screenshot", "audio") and self.preset not in ("copy", "audio")
         e = self._edit() if pic else edits.Edit()
+        ov = getattr(self, "pic_overlay", None)
+        if ov is not None:
+            ov.boxes = self.hide_boxes
+            ov.set_editing(pic and self.hide_fold.is_open and self.hide_fold.isEnabled())
+        self._pic_moves = pic and bool((e.zoom and e.zoom_move) or e.follow)
         self._crop_preview()
         self.view.set_colour(e.bright, e.contrast, e.sat)
         f = []
@@ -621,7 +828,15 @@ class EditorExtras:
             f.append(f"lut3d=file={edits.esc(edits.safe_file(e.lut))}")
         if e.sharpen:
             f.append("unsharp=5:5:0.6:5:5:0")
-        self.view.set_filters(",".join(f))
+        hidden = edits.hide_graph(e.hide, it.width, it.height) if pic and it.width else ""
+        self.view.set_filters(",".join(x for x in [hidden, *f] if x))
+        if ov is not None:
+            if e.logo is not None:
+                if self._logo_pix is None or self._logo_pix[0] != e.logo.path:
+                    self._logo_pix = (e.logo.path, QPixmap(e.logo.path))
+                ov.set_logo(self._logo_pix[1], e.logo.where, e.logo.size, e.logo.opacity)
+            else:
+                ov.set_logo(None)
         self._text_shown = None
         self._preview_text(self.view.time)
 
@@ -633,8 +848,7 @@ class EditorExtras:
         show, where, aspect = "", "bottom", 16 / 9
         if words and it is not None and it.width and self.preset not in ("copy", "audio") and \
                 it.kind not in ("screenshot", "audio"):
-            tl = self.timeline
-            out = edits.to_output(edits.kept(tl.a, tl.b, tl.kept_parts()), t)
+            out = self.seq.to_out(t) if self.seq.pieces else None
             secs = float(self.text_long.currentData() or 0.0)
             speed = float(self.speed.currentData() or 1.0)
             if out is not None and (secs <= 0 or out / max(0.05, speed) < secs):
@@ -654,7 +868,7 @@ class EditorExtras:
         it = self.item
         if it is None or self.view is None or it.kind in ("screenshot", "audio"):
             return
-        t = self.view.time
+        t = self._recording_time()
         out = exporter._free(Path(it.path), f"frame {int(t // 60)}-{t % 60:04.1f}", ".png")
         src, hdr = it.path, bool(it.hdr)
 
@@ -670,22 +884,32 @@ class EditorExtras:
             def done():
                 if ok:
                     self.library.add(str(out))
-                    self.notify(f"Saved {out.name}, beside the clip.", "good")
+                    self.notify(tr("Saved {name}, beside the clip.", name=out.name), "good")
                 else:
-                    self.notify("This frame couldn't be saved as a picture.", "bad")
+                    self.notify(tr("This frame couldn't be saved as a picture."), "bad")
             self._ready.emit(done)
         threading.Thread(target=work, daemon=True).start()
+
+    def _recording_time(self) -> float:
+        """Where the picture shown comes from in the recording (the player plays the timeline)."""
+        t = self.view.time if self.view is not None else 0.0
+        if self.seq.pieces and self._played is not None:
+            i, src = self.seq.src_at(t)
+            if i >= 0:
+                return src
+        return t
 
     def use_as_cover(self):
         it = self.item
         if it is None or self.view is None or it.kind in ("screenshot", "audio"):
             return
-        if lib.write_meta(it.path, cover=round(self.view.time, 3)):
-            it.cover = round(self.view.time, 3)
+        t = round(self._recording_time(), 3)
+        if lib.write_meta(it.path, cover=t):
+            it.cover = t
             self.library.add(it.path)
-            self.notify("The clip's card shows this frame now.", "good")
+            self.notify(tr("The clip's card shows this frame now."), "good")
         else:
-            self.notify("The clip's picture couldn't be changed: is its folder read-only?", "bad")
+            self.notify(tr("The clip's picture couldn't be changed: is its folder read-only?"), "bad")
 
     # ================================================================ captions
     def _caps_state(self):
@@ -697,8 +921,8 @@ class EditorExtras:
         if have:
             name = dict(speech.LANGUAGES).get(self.caption_lang, self.caption_lang)
             n = len(self.caption_lines)
-            self.caps_summary.setText(f"{n} line{'s' if n != 1 else ''}" +
-                                      (f" in {name}" if name and self.caption_lang != "auto" else "") + ".")
+            self.caps_summary.setText(trn("{n} line in {language}.", "{n} lines in {language}.", n, language=name)
+                                      if name and self.caption_lang != "auto" else trn("{n} line.", "{n} lines.", n))
 
     def _caps_message(self, text: str, role: str = "dim"):
         self.caps_msg.setText(text)
@@ -713,18 +937,12 @@ class EditorExtras:
             return
         self._caps_message("")
         if not speech.tool().exists():
-            self._caps_message("Captions need whisper.cpp, which isn't in this copy of Hindsight.", "bad")
+            self._caps_message(tr("Captions need whisper.cpp, which isn't in this copy of Hindsight."), "bad")
             return
         if not speech.ready():
-            box = QMessageBox(self.window())
-            box.setWindowTitle("Download the speech model?")
-            box.setText(f"Captions are written by a speech model on this PC. It's {speech.MODEL_MB} MB, downloaded "
-                        "once from Hugging Face; your clips stay here.")
-            dl = box.addButton("Download", QMessageBox.ButtonRole.AcceptRole)
-            box.addButton("Not now", QMessageBox.ButtonRole.RejectRole)
-            box.setDefaultButton(dl)
-            box.exec()
-            if box.clickedButton() is not dl:
+            if not ask(self, tr("Captions"), tr("Download the speech model?"),
+                       tr("Captions are written by a speech model on this PC. It's {MODEL_MB} MB, downloaded once from Hugging Face; your clips stay here.", MODEL_MB=speech.MODEL_MB),
+                       tr("Download"), tr("Not now")):
                 return
             self._caps_then_make = True
             self.speech.download()
@@ -734,8 +952,10 @@ class EditorExtras:
         self._caps_for = it.path
         self._caps_track_used = track
         self.caps_bar.setValue(0)
-        self.caps_busy_text.setText("Getting the speech…")
-        self.speech.start(it.path, track, self.timeline.a, self.timeline.b, self.caps_lang.currentData() or "auto")
+        self.caps_busy_text.setText(tr("Getting the speech…"))
+        parts = self.seq.parts() or [(0.0, float(it.duration or 0.0))]
+        self.speech.start(it.path, track, min(a for a, _b in parts), max(b for _a, b in parts),
+                          self.caps_lang.currentData() or "auto")
         self._caps_state()
 
     def _caps_progress(self, f: float, what: str):
@@ -745,14 +965,14 @@ class EditorExtras:
     def _caps_done(self, lines, lang: str, err: str):
         if lines is None:
             self._caps_then_make = False
-            self._caps_message(err or "Stopped.", "bad" if err else "dim")
+            self._caps_message(err or tr("Stopped."), "bad" if err else "dim")
         elif self._caps_then_make:              # the model is here now: on to the captions
             self._caps_then_make = False
             self._caps_state()
             self._make_captions()
             return
         elif not lines:
-            self._caps_message("No speech was found in the part to save. Is it on another track?", "warn")
+            self._caps_message(tr("No speech was found in the part to save. Is it on another track?"), "warn")
         else:
             data = {"lines": lines, "lang": lang or "", "track": getattr(self, "_caps_track_used", 0)}
             lib.write_meta(self._caps_for, captions=data)
@@ -778,22 +998,22 @@ class EditorExtras:
 
     def _edit_captions(self):
         d = QDialog(self.window())
-        d.setWindowTitle("The captions' words")
+        d.setWindowTitle(tr("The captions' words"))
         lay = QVBoxLayout(d)
         lay.setContentsMargins(20, 18, 20, 16)
         lay.setSpacing(10)
-        t = theme.label("One caption a line: when it's shown, then its words. Change the words, or the times "
-                        "(minutes:seconds). A line taken out is gone.", "Body", "dim")
+        t = theme.label(tr("One caption a line: when it's shown, then its words. Change the words, or the times "
+                        "(minutes:seconds). A line taken out is gone."), "Body", "dim")
         t.setWordWrap(True)
         lay.addWidget(t)
         ed = QPlainTextEdit()
         ed.setPlainText(speech.to_text(self.caption_lines))
         ed.setFont(look.tabular("Body"))
-        ed.setAccessibleName("The captions")
+        ed.setAccessibleName(tr("The captions"))
         lay.addWidget(ed, 1)
         box = QDialogButtonBox()
-        box.addButton("Save", QDialogButtonBox.ButtonRole.AcceptRole).setDefault(True)
-        box.addButton("Cancel", QDialogButtonBox.ButtonRole.RejectRole)
+        box.addButton(tr("Save"), QDialogButtonBox.ButtonRole.AcceptRole).setDefault(True)
+        box.addButton(tr("Cancel"), QDialogButtonBox.ButtonRole.RejectRole)
         box.accepted.connect(d.accept)
         box.rejected.connect(d.reject)
         lay.addWidget(box)
@@ -805,7 +1025,7 @@ class EditorExtras:
     def _remove_captions(self):
         self.caption_lines, self.caption_lang = [], ""
         self._store_captions()
-        self.notify("The captions are gone from this clip.", "good")
+        self.notify(tr("The captions are gone from this clip."), "good")
 
     def _caps_preview(self):
         if self.view is None:
@@ -815,8 +1035,10 @@ class EditorExtras:
         if not lines:
             self.view.set_subtitles("")
             return
-        text = edits.captions_srt(edits.Edit(captions=[tuple(x) for x in lines]),
-                                  [(0.0, max(b for _a, b, _w in lines) + 1.0)])
+        # in the player's time: the recording's, or the timeline's when it plays the pieces
+        shown = [(p.a, p.b) for p in self.seq.pieces] if self.seq.pieces and self._played is not None else \
+            [(0.0, max(b for _a, b, _w in lines) + 1.0)]
+        text = edits.captions_srt(edits.Edit(captions=[tuple(x) for x in lines]), shown)
         p = paths.cache_dir() / "captions" / "preview.srt"
         p.parent.mkdir(parents=True, exist_ok=True)
         try:
@@ -831,10 +1053,10 @@ class EditorExtras:
         lines, role = [], ""
         e = job.edit
         if e.captions and not e.captions_burn and job.preset == "share" and job.tgt.key != "youtube":
-            lines.append(f"{job.tgt.name} doesn't show captions kept in the file: choose On the picture in Captions.")
+            lines.append(tr("{name} doesn't show captions kept in the file: choose On the picture in Captions.", name=job.tgt.name))
             role = "warn"
         if e.smooth and job.preset not in ("copy", "audio") and job.speed < 1:
-            lines.append("Smooth slow motion takes a while to save: about half a minute for each second of the clip.")
+            lines.append(tr("Smooth slow motion takes a while to save: about half a minute for each second of the clip."))
         if job.preset == "copy" and len(job.parts) > 1:
-            lines.append(f"{len(job.parts)} parts, each starting on the nearest second before.")
+            lines.append(tr("{count} pieces, each starting on the nearest second before.", count=len(job.parts)))
         return lines, role

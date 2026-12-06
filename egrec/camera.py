@@ -10,6 +10,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from . import paths
+from .i18n import tr
 
 SHAPES = ("as_is", "rounded", "square", "round")
 WHITE = "lum=235:cb=128:cr=128"         # white in YUV (limited range)
@@ -35,14 +36,14 @@ def take_wall(cam: str, busy: bool = False) -> str:
         r = None
     if r is None or r.returncode != 0 or not tmp.is_file():
         if busy:
-            return ("The camera is in use by instant replay or a recording, so the picture couldn't be taken. Turn instant "
-                    "replay off for a moment and try again, or let more than one program use the camera (Windows "
-                    "Settings › Bluetooth & devices › Cameras › your camera).")
-        return "The camera didn't give a picture. Check that it's connected and not in use by another program."
+            return tr("The camera is in use by instant replay or a recording, so the picture couldn't be taken. Turn "
+                      "instant replay off for a moment and try again, or let more than one program use the camera "
+                      "(Windows Settings › Bluetooth & devices › Cameras › your camera).")
+        return tr("The camera didn't give a picture. Check that it's connected and not in use by another program.")
     try:
         tmp.replace(out)
     except OSError as e:
-        return f"The picture couldn't be kept: {e.strerror or e}."
+        return tr("The picture couldn't be kept: {err}.", err=e.strerror or e)
     return ""
 
 

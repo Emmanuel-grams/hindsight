@@ -8,6 +8,7 @@ from PySide6.QtWidgets import QCheckBox, QDialog, QHBoxLayout, QVBoxLayout
 
 from . import eg_theme as theme
 from .widgets import accent_button, button
+from .i18n import tr, trn
 
 LITTLE = 3.0            # seconds: less than this in the replay isn't worth asking about
 
@@ -15,11 +16,11 @@ LITTLE = 3.0            # seconds: less than this in the replay isn't worth aski
 def _length(secs: float) -> str:
     s = int(round(secs))
     if s < 60:
-        return f"{s} seconds"
+        return trn("{n} second", "{n} seconds", s)
     m, s = divmod(s, 60)
     if m < 60:
-        return f"{m} minute{'s' if m > 1 else ''}" if s == 0 else f"{m} min {s:02d} s"
-    return f"{m // 60} h {m % 60:02d} min"
+        return trn("{n} minute", "{n} minutes", m) if s == 0 else tr("{m} min {s:02d} s", m=m, s=s)
+    return tr("{h} h {m:02d} min", h=m // 60, m=m % 60)
 
 
 class RestartDialog(QDialog):
@@ -27,27 +28,31 @@ class RestartDialog(QDialog):
 
     def __init__(self, parent, seconds: float, why: str, recording: bool):
         super().__init__(parent, Qt.WindowType.Dialog | Qt.WindowType.WindowTitleHint | Qt.WindowType.WindowCloseButtonHint)
-        self.setWindowTitle("Instant replay")
+        self.setWindowTitle(tr("Instant replay"))
         lay = QVBoxLayout(self)
         lay.setContentsMargins(20, 18, 20, 16)
         lay.setSpacing(10)
-        lay.addWidget(theme.label("Instant replay will start over", "Subtitle"))
-        when = "when this recording ends" if recording else "now"
-        body = theme.label(f"{why} starts over {when}, and the last {_length(seconds)} is let go. Save it as a clip "
-                           f"first to keep it.", "Body", "dim")
+        lay.addWidget(theme.label(tr("Instant replay will start over"), "Subtitle"))
+        if recording:
+            say = tr("{why} Instant replay starts over when this recording ends, and the last {length} is let go. "
+                     "Save it as a clip first to keep it.", why=why, length=_length(seconds))
+        else:
+            say = tr("{why} Instant replay starts over now, and the last {length} is let go. Save it as a clip first "
+                     "to keep it.", why=why, length=_length(seconds))
+        body = theme.label(say, "Body", "dim")
         body.setWordWrap(True)
         body.setMinimumWidth(420)
         body.setMaximumWidth(460)
         lay.addWidget(body)
-        self.dont_ask = QCheckBox("Don't ask again")
-        self.dont_ask.setToolTip("Asking can be turned on again in Settings › Instant replay")
+        self.dont_ask = QCheckBox(tr("Don't ask again"))
+        self.dont_ask.setToolTip(tr("Asking can be turned on again in Settings › Instant replay"))
         lay.addWidget(self.dont_ask)
         row = QHBoxLayout()
         row.setSpacing(8)
         row.addStretch(1)
-        save = accent_button("Save a clip, then change")
-        change = button("Change it")
-        cancel = button("Cancel")
+        save = accent_button(tr("Save a clip, then change"))
+        change = button(tr("Change it"))
+        cancel = button(tr("Cancel"))
         for b in (save, change, cancel):
             row.addWidget(b)
         lay.addSpacing(6)

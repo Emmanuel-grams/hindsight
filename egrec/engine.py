@@ -21,6 +21,7 @@ import queue
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from ctypes import wintypes
@@ -29,12 +30,13 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
-from . import audio, camera, children, crashlog, edits, encoders, mempieces, paths, personkey, sources
+from . import audio, camera, children, crashlog, edits, encoders, filters, loud, mempieces, paths, personkey, sources
+from .i18n import tr, trn
 
 SEGMENT = 1.0                 # seconds in a piece
 # settings the running capture can't take: FFmpeg starts again with them (instant replay keeps what it holds when the new
 # capture makes the same kind of pieces; see Engine._keep)
-RESTARTS = ("source", "region", "monitor", "window_title", "fps", "resolution", "cursor", "encoder", "codec", "quality",
+RESTARTS = ("source", "region", "monitor", "window_title", "fps", "resolution", "custom_size", "cursor", "encoder", "codec", "quality",
             "game_only",
             "layout", "pip_main", "pip_swap", "pip_corner", "vfr", "hdr", "webcam", "webcam_corner", "webcam_size",
             "system_audio", "mic", "system_device", "mic_device", "separate_tracks", "audio_bitrate", "mic_noise",
@@ -49,7 +51,13 @@ NOT_GAMES = {"chrome.exe", "msedge.exe", "firefox.exe", "opera.exe", "opera_gx.e
              "vlc.exe", "mpv.exe", "mpc-hc64.exe", "mpc-be64.exe", "potplayermini64.exe", "wmplayer.exe", "video.ui.exe",
              "microsoft.media.player.exe", "powerpnt.exe", "teams.exe", "ms-teams.exe", "zoom.exe", "discord.exe",
              "obs64.exe", "steam.exe", "steamwebhelper.exe", "epicgameslauncher.exe", "egplayer.exe", "photos.exe",
-             "code.exe", "devenv.exe", "acrord32.exe", "acrobat.exe", "winword.exe", "excel.exe"}
+             "code.exe", "devenv.exe", "acrord32.exe", "acrobat.exe", "winword.exe", "excel.exe",
+             # talking and music: never the game, always a track of their own
+             "discordptb.exe", "discordcanary.exe", "ts3client_win64.exe", "teamspeak.exe", "skype.exe", "slack.exe",
+             "telegram.exe", "whatsapp.exe", "signal.exe", "mumble.exe", "guilded.exe", "spotify.exe", "itunes.exe",
+             "applemusic.exe", "tidal.exe", "deezer.exe", "aimp.exe", "foobar2000.exe", "musicbee.exe", "winamp.exe",
+             "battle.net.exe", "eadesktop.exe", "upc.exe", "galaxyclient.exe", "riotclientux.exe",
+             "riotclientservices.exe", "xboxpcapp.exe", "medal.exe", "nvidia app.exe", "nvcontainer.exe"}
 SPLITS = {"30m": ("time", 30 * 60), "60m": ("time", 60 * 60), "4gb": ("size", 4 * 1024 ** 3)}
 
 
@@ -159,8 +167,31 @@ def clean_buffer(root: Path):
             inside = os.listdir(e.path)
         except OSError:
             continue
+        if any(n.startswith("recording-") and n.endswith(".json") for n in inside):
+            continue                            # a recording being saved from it (Engine.recover_recordings)
         if not inside or "list.csv" in inside or any(n.startswith("seg_") for n in inside):
             shutil.rmtree(e.path, ignore_errors=True)
+
+
+def _listed(folder: Path) -> list:
+    """The pieces a capture folder's list names that are on the disk (after a crash; those kept in memory are gone)."""
+    segs = []
+    try:
+        lines = (folder / "list.csv").read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return segs
+    for line in lines:
+        parts = line.split(",")
+        if len(parts) < 3:
+            continue
+        try:
+            g = Segment(parts[0], float(parts[1]), float(parts[2]), folder=folder)
+            g.size = (folder / g.name).stat().st_size
+        except (ValueError, OSError):
+            continue
+        if g.size:
+            segs.append(g)
+    return segs
 
 
 def runs(segs: list) -> list[list]:
@@ -174,10 +205,29 @@ def runs(segs: list) -> list[list]:
     return out
 
 
+def custom_size(res) -> tuple[int, int] | None:
+    """A custom size ("1600x900", Settings › Video › Size › Custom) as numbers; None for anything else."""
+    try:
+        a, b = str(res).lower().split("x", 1)
+        w, h = int(a), int(b)
+    except ValueError:
+        return None
+    return (w, h) if w >= 16 and h >= 16 else None
+
+
 def _fit(w: int, h: int, res) -> tuple[int, int]:
-    """A picture's size at the chosen height ("native" or a number of lines), never larger than it is (as _source and
-    _window_source size it)."""
-    if res != "native" and int(res) < h:
+    """A picture's size with the chosen Size, never larger than it is: "native"; a number of lines (the width follows
+    the picture's shape); or a custom width x height, which the picture fits inside keeping its shape (a 16:9 screen
+    at 1440x1080 is 1440x810: no bars, nothing stretched). Even numbers, as the encoders want."""
+    box = custom_size(res)
+    if box is not None:
+        bw, bh = box
+        if w <= bw and h <= bh:
+            return w, h
+        if w * bh <= bw * h:                            # the height is what's short
+            return max(2, w * bh // max(1, h) // 2 * 2), max(2, bh // 2 * 2)
+        return max(2, bw // 2 * 2), max(2, h * bw // max(1, w) // 2 * 2)
+    if res != "native" and str(res).isdigit() and int(res) < h:
         return int(w * int(res) / max(1, h)) // 2 * 2, int(res)
     return w, h
 
@@ -366,6 +416,7 @@ class AudioHub:
         self.slot_log: list[tuple[float, int, str, str]] = []     # (when, slot, program file or "" for none, name)
         self.heard: list[list[float]] = [[] for _ in range(PROGRAM_SLOTS)]     # each 0.5 s with sound, by its start
         self.paths: dict[str, str] = {}         # program file (lower case) -> its path, for the clip editor's icons
+        self.game_exe = ""                      # the game in its own track ("game"), when one is
         self._freed = [0.0] * PROGRAM_SLOTS
         self._last = [""] * PROGRAM_SLOTS
         self._log_lock = threading.Lock()
@@ -378,14 +429,22 @@ class AudioHub:
                 if a.get("on", True) is False:
                     return 0.0
                 try:
-                    return max(0.0, min(2.0, float(a.get("volume", 100)) / 100.0))
+                    return max(0.0, float(a.get("volume", 100)) / 100.0)      # typed on the Capture page: no top
                 except (TypeError, ValueError):
                     return 1.0
         return 1.0
 
     def _turned(self) -> set[str]:
+        """Programs whose sound is made different in recordings: turned up or down, muted, or with filters on."""
         return {str(a.get("exe", "")).lower() for a in self.s["app_volumes"] or []
-                if a.get("volume", 100) != 100 or a.get("on", True) is False}
+                if a.get("volume", 100) != 100 or a.get("on", True) is False} | filters.programs(self.s)
+
+    def exe_of(self, key: str) -> str:
+        """The program in a track of its own ("game", "slot:i"), "" when none is."""
+        if key.startswith("slot:"):
+            p = self.slots[int(key[5:])]
+            return p[1] if p else ""
+        return self.game_exe if key == "game" else ""
 
     def mixing(self, procs: dict) -> bool:
         """Whether the PC's sound is made of programs' own sound: when a program that's running is turned up or down."""
@@ -413,9 +472,9 @@ class AudioHub:
         return not dev or any(d.id == dev and d.default for d in audio.devices(True))
 
     def slot_gain(self, i: int) -> float:
-        """A program's track: at its volume in recordings, silent while PC sound isn't recorded."""
+        """A program's track: at its volume in recordings, silent while PC sound isn't recorded or is muted."""
         p = self.slots[i]
-        return self.gain_of(p[1]) if p and self.s["system_audio"] else 0.0
+        return self.gain_of(p[1]) if p and self.s["system_audio"] and not self.s["system_muted"] else 0.0
 
     def _assign(self, procs: dict):
         """Each program with sound (or added on the Capture page) gets a place while it runs: the one it had before if
@@ -524,6 +583,8 @@ class AudioHub:
             p = self.slots[int(key[5:])]
             return ("app", p[0]) if p else None
         pid = self.game(procs) if key == "game" else 0
+        if key == "game":
+            self.game_exe = procs.get(pid, (0, ""))[1] if pid else ""
         return ("app", pid) if pid else None
 
     def ensure(self, need: bool):
@@ -551,7 +612,7 @@ class AudioHub:
                                        None)
                             try:
                                 self.caps[key] = audio.AppMix(dev.mix_rate if dev else 48000, dev.mix_channels if dev else 2,
-                                                              self.gain_of, want[1])
+                                                              self.gain_of, want[1], self._fx_of)
                             except audio.CaptureError:
                                 self._mix_failed_until = time.monotonic() + 60
                                 want = ("system", want[1], True)
@@ -577,10 +638,13 @@ class AudioHub:
                         self.errors[key] = str(e)
                         self._retry_at[key] = time.monotonic() + 2.0
                     except OSError as e:
-                        self.errors[key] = f"The sound helper is missing ({e})."
+                        self.errors[key] = tr("The sound helper is missing ({e}).", e=e)
                         self._retry_at[key] = time.monotonic() + 30.0
                 if key not in keys and self.caps.get(key) is None:
                     self.caps.pop(key, None)
+
+    def _fx_of(self, exe: str) -> str:
+        return filters.spec_of(self.s, filters.app_source(exe))
 
     def get(self, key: str) -> audio.Capture | None:
         return self.caps.get(key)
@@ -621,6 +685,9 @@ class Feed(threading.Thread):
         self._heard_at = 0.0
         self._mon: audio.Monitor | None = None      # the microphone played back (Settings › Sound)
         self._mon_retry = 0.0
+        self.fx: audio.Fx | None = None             # its filters (egrec/filters.py), while it has any
+        self.fx_source: str | None = None           # whose filters: its own, or the program's in its track
+        self._fx_every = None                       # the settings' filters they were made from (a change: a new one)
 
     def _zeros(self, frames: int) -> bool:
         while frames > 0 and not self.stop_flag:
@@ -636,14 +703,33 @@ class Feed(threading.Thread):
         if self.slot is not None:
             return self.hub.slot_gain(self.slot)
         if self.key in ("mic2", "card"):
-            return self.s[f"{self.key}_volume"] / 100.0 if _source_on(self.s, self.key) else 0.0
-        if self.key not in ("system", "mic"):          # the game's own track: as it is
-            return 1.0
+            if not _source_on(self.s, self.key) or self.s[f"{self.key}_muted"]:
+                return 0.0
+            return self.s[f"{self.key}_volume"] / 100.0
+        if self.key not in ("system", "mic"):          # the game's own track: as it is, silent while PC sound is muted
+            return 0.0 if self.s["system_muted"] else 1.0
         if self.key == "system":
-            return 0.0 if not self.s["system_audio"] else self.s["system_volume"] / 100.0
+            return 0.0 if not self.s["system_audio"] or self.s["system_muted"] else self.s["system_volume"] / 100.0
         if not self.s["mic"] or (self.gate is not None and not self.gate()):
             return 0.0
         return self.s["mic_volume"] / 100.0
+
+    def _filters(self) -> audio.Fx | None:
+        """Its filters, as the settings have them now (changed while it runs: nothing restarts), or None."""
+        every = self.s["sound_filters"]
+        if self.key in filters.SOURCES:
+            src = self.key
+        else:
+            exe = self.hub.exe_of(self.key)
+            src = filters.app_source(exe) if exe else None
+        if every is not self._fx_every or src != self.fx_source:
+            self._fx_every, self.fx_source = every, src
+            spec = filters.spec_of(self.s, src)
+            if spec and self.fx is None and audio.filters_possible():
+                self.fx = audio.Fx(self.rate)
+            if self.fx is not None:
+                self.fx.set(spec)
+        return self.fx if self.fx is not None and self.fx.spec else None
 
     def _channel(self, cap: audio.Capture) -> int:
         """Microphone: 1 = use the left side for both, 2 = the right; "auto" looks for a side that stays silent."""
@@ -709,25 +795,33 @@ class Feed(threading.Thread):
             if self._mon is not None:
                 self._mon.close()
                 self._mon = None
+            if self.fx is not None:
+                self.fx.close()
 
     def _run(self):
         if not self.pipe.connect() or self.stop_flag:
             return
         first_block = True
+        late = 0
         while not self.stop_flag:
             cap = self.hub.get(self.key)
             fits = cap is not None and (cap.rate, cap.channels, cap.bits, cap.is_float) == (self.rate, self.channels, self.bits,
                                                                                           self.is_float)
             data, first = (cap.read() if fits else (b"", 0))
             n = len(data) // self.align
+            fx = self._filters()
+            if (fx.late if fx else 0) != late:
+                late = fx.late if fx else 0
+                first_block = True              # noise suppression put on or taken off: back in time at once
             if n:
                 pf, pt, started, _ = cap.clock()
                 if pt <= 0:
                     # no packet yet (the PC's sound while nothing has played since it opened): the capture makes the
                     # silence itself, in real time from when it started
                     pf, pt = 0, started
-                # when the first frame of this block was recorded (moved as chosen in Settings › Sound › Timing)
-                when = pt + (first - pf) / self.rate + self._shift()
+                # when the first frame of this block was recorded (moved as chosen in Settings › Sound › Timing; noise
+                # suppression gives it out a little late, so it goes back where it was heard)
+                when = pt + (first - pf) / self.rate + self._shift() - (fx.late / self.rate if fx else 0)
                 ideal = round((when - self.t0) * self.rate)
                 diff = ideal - self.pos
                 tol = 0 if first_block else int(TOLERANCE * self.rate)
@@ -742,8 +836,14 @@ class Feed(threading.Thread):
                     data = data[drop * self.align:]
                     n -= drop
                     self.dropped += drop
+                    first_block = drop < -diff                   # more than this block: the rest from the next
                 if n:
-                    data = audio.process(data, cap, self._gain(), self._channel(cap))
+                    if fx is not None:              # the filters before the volume, as on a mixer
+                        data = audio.process(data, cap, 1.0, self._channel(cap))
+                        data = fx.run(data, cap.channels, cap.bits, cap.is_float)
+                        data = audio.process(data, cap, self._gain(), 0)
+                    else:
+                        data = audio.process(data, cap, self._gain(), self._channel(cap))
                     if self.key in ("mic", "card"):
                         self._hear(data, cap)
                     if self.slot is not None and when - self._heard_at >= 0.5 and _loud(data):
@@ -818,6 +918,7 @@ class Session:
     server: object = None                   # its pieces kept in memory (mempieces.PieceServer), or None
     person: object = None                   # the camera's person model (personkey.PersonKey), or None
     backlog: str = ""                       # list lines whose piece isn't in memory yet
+    found: dict | None = None               # recovered after a crash: the programs heard in each program's track
 
     def now(self) -> float:
         return time.perf_counter() - self.t0_qpc
@@ -869,6 +970,9 @@ class Engine(QObject):
         self._folder_jobs: dict[Path, int] = {}  # joins still to come, by session folder (it stays until they're done)
         self._claimed: set[Path] = set()        # names of files waiting to be joined: two saves in a second differ
         self._rec_waiting: list[dict] = []      # recordings stopped while instant replay goes on, waiting for their last piece
+        self._marks: dict[str, Path] = {}       # a recording being saved -> its note (_rec_note), which goes once it's saved
+        self._rec_mark: Path | None = None
+        self._rec_wall = 0.0
         self._restart_tries = 0
         self._apply_later = False
         self.paused = False
@@ -889,11 +993,19 @@ class Engine(QObject):
         self._play_timer = QTimer(self, interval=2000, timeout=self._play_check)
         self._profile: dict | None = None       # the running game's own settings (Settings › Instant replay)
         self._profiles_timer = QTimer(self, interval=3000, timeout=self._profile_check)
+        self._loud: dict[str, loud.Detector] = {}     # clips from loud moments: a listener for each sound
+        # recording on a timer: it starts by itself at a time, and/or stops by itself
+        self.timer_start_at = 0.0               # time.time() a recording starts at (0: none)
+        self.timer_length = 0.0                 # then it records this long (0: until stopped)
+        self.timer_stop_at = 0.0                # time.monotonic() the recording stops at (0: none)
+        self._rec_timer = QTimer(self, interval=500, timeout=self._rec_timer_check)
+        self._loud_timer = QTimer(self, interval=100, timeout=self._loud_tick)
         self._watching = False
         self._sessions_seen = 0
         self._watch_since = 0.0
         self._done.connect(lambda fn: fn())
         settings.changed.connect(self._setting_changed)
+        self._loud_update()
         threading.Thread(target=self._probe, daemon=True).start()
         self._clean_old_buffers()
 
@@ -904,7 +1016,7 @@ class Engine(QObject):
 
     def _probed(self):
         self.ready = True
-        self.encoder, self.codec = encoders.choose(self.s["encoder"], self.s["codec"])
+        self._shown_format()
         self._profile_check(quiet=True)             # a game with settings of its own running already: those first
         self.stateChanged.emit()
         if self.s["play_mode"] != "off":
@@ -921,33 +1033,48 @@ class Engine(QObject):
     def _clean_old_buffers(self):
         children.stop_orphans()                 # FFmpeg of a run that crashed would still hold its buffer
         for root in dict.fromkeys([paths.cache_dir() / "buffer", self.buffer_root()]):
+            try:
+                self.recover_recordings(root)
+            except Exception:                   # noqa: BLE001 (never in the way of starting)
+                crashlog.fault(*sys.exc_info(), where=" recovering a recording")
             clean_buffer(root)
 
     def encoder_summary(self) -> str:
         if not self.ready:
-            return "Checking the graphics card…"
+            return tr("Checking the graphics card…")
         enc, codec = encoders.choose(self.s["encoder"], self.s["codec"])
-        return encoders.summary(enc, codec)
+        return encoders.summary(enc, encoders.for_quality(enc, codec, self._opt("quality"))[0])   # Lossless: AV1 is H.264
 
     # ---------------------------------------------------------------- meters
     def _game_pid(self, procs: dict) -> int:
         """The program being played, for the game's own sound track: in window capture the captured window's program;
-        otherwise the program in front when it fills its screen or plays sound (not Hindsight or Windows' own
-        parts). It stays the game while other things are in front."""
+        otherwise one added as a game (Settings › Instant replay), or the program in front when it fills its screen,
+        not Hindsight, Windows' own parts, or a program that's never a game (talking, music, browsers, players). It
+        stays the game while other things are in front. (Once a program in front playing sound counted too: Discord
+        in a call became "the game", its voices went in the Game track and it got no track of its own.)"""
         if self._window_hwnd and (self.s["source"] == "window" or self._game_window):
             pid = _pid_of(self._window_hwnd)
             self._game = audio.root(pid, procs) if pid in procs else 0
             return self._game
+        skip = NOT_GAMES | audio.SHELL | _exes(self.s["games_skip"])
+        if self._game and procs.get(self._game, (0, ""))[1].lower() in skip:
+            self._game = 0                                      # (left out since it became the game)
+            self._game_fg = 0
+        added = _exes(self.s["games_add"]) - _exes(self.s["games_skip"])
+        if added and not self._game:
+            for pid, (_, exe) in procs.items():
+                if exe.lower() in added and pid != os.getpid():
+                    self._game = audio.root(pid, procs)
+                    break
         fg = sources.foreground_hwnd()
         checked_fg, checked_at = self._game_checked
         if fg and fg != self._game_fg and (fg != checked_fg or time.monotonic() - checked_at > 10):
             self._game_checked = (fg, time.monotonic())       # a window that isn't the game: looked at again in 10 s
             pid = _pid_of(fg)
             exe = procs.get(pid, (0, ""))[1].lower()
-            if pid and pid != os.getpid() and exe and exe not in audio.SHELL:
+            if pid and pid != os.getpid() and exe and exe not in skip:
                 r = audio.root(pid, procs)
-                if r != self._game and (sources.fills_screen(fg) or
-                                        any(a.exe.lower() == exe and a.playing for a in audio.app_sessions())):
+                if r != self._game and (sources.fills_screen(fg) or exe in added):
                     self._game = r
                     self._game_fg = fg
         if self._game and self._game not in procs:
@@ -990,7 +1117,7 @@ class Engine(QObject):
             self._playing, self._play_gone = 0, time.monotonic()
             if self._play_rec and self.recording:
                 self._play_rec = False
-                self.notice.emit(f"{name} closed, so the recording stops.", "info", "")
+                self.notice.emit(tr("{name} closed, so the recording stops.", name=name), "info", "")
                 self.stop_recording()
         if not self._playing:
             pid, exe = self._find_game(procs)
@@ -999,11 +1126,11 @@ class Engine(QObject):
                 name = audio.app_name(exe, audio.exe_path(pid))
                 if mode == "replay" and not (self.replay_active or self.replay_starting):
                     self._play_replay = True
-                    self.notice.emit(f"{name} is running: instant replay is on.", "info", "")
+                    self.notice.emit(tr("{name} is running: instant replay is on.", name=name), "info", "")
                     self.start_replay()
                 elif mode == "record" and not self.recording and not self.stopping:
                     self._play_rec = True
-                    self.notice.emit(f"{name} is running: recording.", "info", "")
+                    self.notice.emit(tr("{name} is running: recording.", name=name), "info", "")
                     self.start_recording()
         if not self._playing and self._play_replay and self.replay_active and not self.recording and \
                 time.monotonic() - self._play_gone > 60:
@@ -1047,6 +1174,21 @@ class Engine(QObject):
     def levels(self) -> dict:
         return self.hub.levels()
 
+    def filter_levels(self, source: str, reader: int = 0):
+        """How loud a source comes out of its filters now (audio.FxLevel), or None: none on, or capture isn't running
+        (they run as the sound is recorded). reader 0: the Capture page, 1: the Filters window."""
+        if source.startswith("app:"):
+            mix = self.hub.get("system")
+            if isinstance(mix, audio.AppMix):           # the program in PC sound
+                got = mix.fx_levels(source[4:], reader)
+                if got is not None:
+                    return got
+        sess = self.session
+        for f in list(sess.feeds) if sess is not None else []:
+            if f.fx_source == source and f.fx is not None and f.fx.spec:
+                return f.fx.levels(reader)
+        return None
+
     # ---------------------------------------------------------------- frame rate
     # ---------------------------------------------------------------- settings for each game
     PROFILE_KEYS = ("fps", "quality", "resolution")
@@ -1059,13 +1201,25 @@ class Engine(QObject):
             self._person_new.stop()
             self._person_new = None
 
+    def _shown_format(self):
+        """The encoder and format as the next capture would use them (Lossless records AV1 as H.264)."""
+        enc, codec = encoders.choose(self.s["encoder"], self.s["codec"])
+        self.encoder, self.codec = enc, encoders.for_quality(enc, codec, self._opt("quality"))[0]
+
+    def _sw_format(self, usual: str = "nv12") -> str:
+        """The pixel format of frames made on the processor: 4:4:4 for Lossless (every pixel's colour kept), else the
+        usual 4:2:0."""
+        return "yuv444p" if getattr(self, "_lossless", False) else usual
+
     def _opt(self, key: str, s=None):
         """The frame rate, quality or size to capture with: the running game's own (Settings › Instant replay ›
         Settings for each game), else as set. s: settings as they would be (_With)."""
         v = (self._profile or {}).get(key)
-        if v not in (None, ""):
-            return v
-        return (s or self.s)[key]
+        if v in (None, ""):
+            v = (s or self.s)[key]
+        if key == "resolution" and v == "custom":
+            return (s or self.s)["custom_size"] if custom_size((s or self.s)["custom_size"]) else "native"
+        return v
 
     def _profile_check(self, quiet: bool = False):
         """Every 3 s while there are games with settings of their own: the first in the list that runs is used, and
@@ -1085,15 +1239,37 @@ class Engine(QObject):
         after = {k: self._opt(k) for k in self.PROFILE_KEYS}
         if (was or {}).get("exe") != (found or {}).get("exe") and not quiet:
             if found:
-                self.notice.emit(f"{found.get('name') or found['exe']} is running: its own settings are used.", "info", "")
+                self.notice.emit(tr("{value} is running: its own settings are used.", value=found.get('name') or found['exe']), "info", "")
             elif was:
-                self.notice.emit("The game closed: back to your usual settings.", "info", "")
+                self.notice.emit(tr("The game closed: back to your usual settings."), "info", "")
         if before == after or self.session is None:
             return
         if self.recording or self._rec_waiting or self._pending_clips:
             self._apply_later = True
             return
         self._restart()
+
+    def game_now(self) -> tuple[str, str]:
+        """The game being played, as (its name, its program file), for the Clips page to group clips by: the game with
+        settings of its own that runs, else the program counted as the game (for its sound track), else the program
+        in front (not Hindsight, not the desktop). ("", "") when there's none."""
+        p = self._profile
+        if p and p.get("exe"):
+            return str(p.get("name") or audio.app_name(str(p["exe"]), str(p.get("path") or ""))), str(p["exe"])
+        try:
+            procs = audio.processes()
+        except Exception:
+            procs = {}
+        pid = self._game if self._game in procs else 0
+        exe = procs[pid][1] if pid else ""
+        if not exe:
+            fg = sources.foreground()
+            pid = _pid_of(fg.hwnd) if fg else 0
+            if fg and fg.exe and pid != os.getpid() and fg.exe.lower() not in NOT_GAMES:
+                exe = fg.exe
+        if not exe:
+            return "", ""
+        return audio.app_name(exe, audio.exe_path(pid) if pid else ""), exe
 
     def profile_name(self) -> str:
         """The game whose settings are used now ("" for none)."""
@@ -1174,7 +1350,7 @@ class Engine(QObject):
         """(width, height, each screen's tile size) of the picture with every screen. The chosen size is the height of
         one screen; side by side and one above the other add up, within what the codec takes."""
         mh, mw = max(m.height for m in mons), max(m.width for m in mons)
-        f = min(1.0, int(res) / mh) if res != "native" else 1.0
+        f = min(1.0, _fit(mw, mh, res)[1] / mh)
         most = MAX_WIDTH.get(codec, 4096)
         if layout == "side":
             H = _even(mh * f)
@@ -1227,7 +1403,7 @@ class Engine(QObject):
         grab, thin = _grab_rate(fps), f",fps=fps={fps}:start_time=0"   # each screen on time before leaving the card
         # tiles made NV12 (what the encoder takes), so the joined picture needs no second conversion: measured, two
         # 1080p screens at 60 fps, 126 % of a core against 154 % through YUV 4:2:0 and NV12 after joining
-        yuv = "out_color_matrix=bt709:out_range=tv,format=nv12"
+        yuv = f"out_color_matrix=bt709:out_range=tv,format={self._sw_format()}"
 
         def fit(mw: int, mh: int, w: int, h: int, to_yuv: bool = False) -> str:
             """The chain that puts an mw x mh picture in w x h: shrunk to fit, and centred when its shape differs."""
@@ -1314,8 +1490,7 @@ class Engine(QObject):
         inputs = ["-thread_queue_size", "512", "-f", "dshow", "-rtbufsize", "64M", "-i", f"video={cam}"]
         if self.s["webcam_key"] == "person" and not self._person_failed:
             if not personkey.model_present():
-                self._tell_once("cam-person", "The camera's background stays: the person model isn't there "
-                                              f"(bin\\{personkey.MODEL}).", "warn")
+                self._tell_once("cam-person", tr("The camera's background stays: the person model isn't there (bin\\{MODEL}).", MODEL=personkey.MODEL), "warn")
             else:
                 # the camera is read by the person model's helper, and comes in through a pipe with its background
                 # already taken out; it's made a little larger than shown, 16:9, 360 to 720 lines
@@ -1337,8 +1512,8 @@ class Engine(QObject):
         wall = camera.wall_path()
         has_wall = self.s["webcam_key"] == "wall" and wall.is_file()
         if self.s["webcam_key"] == "wall" and not has_wall:
-            self._tell_once("cam-wall", "The camera's background stays: take a picture of the wall first, in Settings › "
-                                        "Camera.", "warn")
+            self._tell_once("cam-wall", tr("The camera's background stays: take a picture of the wall first, in Settings › "
+                                        "Camera."), "warn")
         lines, used = camera.chain(self.s, index, H, setpts, index + 1 if has_wall else None)
         if used:
             inputs += ["-i", str(wall)]
@@ -1359,14 +1534,14 @@ class Engine(QObject):
         cam_setpts = SETPTS.format(t0=t0_wall - cam_ms * 1000)
         rate = "" if s["vfr"] else f",fps=fps={fps}:start_time=0"
         cam = self._camera()
-        to_sw = f",scale=out_color_matrix=bt709:out_range=tv,format=nv12{SW_TAGS}[v]"
+        to_sw = f",scale=out_color_matrix=bt709:out_range=tv,format={self._sw_format()}{SW_TAGS}[v]"
         if s["source"] == "card":
             return self._card_plan(fps, codec, setpts, rate, cam, cam_index, to_sw, cam_setpts)
         if s["source"] == "screens":
             mons = sources.monitors()
             if len(mons) >= 2:
                 return self._screens_plan(mons, fps, enc, codec, setpts, rate, cam, cam_index, to_sw, cam_setpts)
-            self._tell_once("one-screen", "Only one screen is connected, so it's recorded on its own.")
+            self._tell_once("one-screen", tr("Only one screen is connected, so it's recorded on its own."))
         cpu = bool(cam)
         src = self._source(fps, enc, cpu)
         if src is None:
@@ -1387,14 +1562,14 @@ class Engine(QObject):
             if m is not None and sources.hdr_on(m):
                 hc = encoders.hdr_codec(enc, codec)
                 if hc is None:
-                    self._tell_once("hdr-codec", "The screen is in HDR, but this encoder can't record HDR (that takes HEVC "
-                                                 "or AV1), so it's recorded in SDR.", "warn")
+                    self._tell_once("hdr-codec", tr("The screen is in HDR, but this encoder can't record HDR (that takes HEVC "
+                                                 "or AV1), so it's recorded in SDR."), "warn")
                 elif m.adapter != 0:
-                    self._tell_once("hdr-adapter", "HDR is recorded only from screens on the main graphics card, so this "
-                                                   "one is recorded in SDR.", "warn")
+                    self._tell_once("hdr-adapter", tr("HDR is recorded only from screens on the main graphics card, so this "
+                                                   "one is recorded in SDR."), "warn")
                 else:
                     if cam:
-                        self._tell_once("hdr-cam", "The camera is left out while HDR is recorded.", "info")
+                        self._tell_once("hdr-cam", tr("The camera is left out while HDR is recorded."), "info")
                     fmt = "yuv420p10le" if enc.feed == "sw" else "p010le"
                     dup = ":dup_frames=0" if s["vfr"] else ""
                     cursor = 1 if s["cursor"] else 0
@@ -1413,7 +1588,8 @@ class Engine(QObject):
             tail = ",hwmap=derive_device=qsv,format=qsv"
         elif enc.feed == "sw":
             sc = f"{size[0]}:{size[1]}:" if scale else ""
-            tail = f",hwdownload,format=bgra,scale={sc}out_color_matrix=bt709:out_range=tv,format=yuv420p{SW_TAGS}"
+            tail = (f",hwdownload,format=bgra,scale={sc}out_color_matrix=bt709:out_range=tv,"
+                    f"format={self._sw_format('yuv420p')}{SW_TAGS}")
         return VideoPlan([f"{src_filter},{setpts}{rate}{tail}{encoders.colour_filter(enc)}[v]"], name, size, codec)
 
     def _card_plan(self, fps, codec, setpts, rate, cam, index, to_sw, cam_setpts) -> VideoPlan | None:
@@ -1422,7 +1598,7 @@ class Engine(QObject):
         s = self.s
         dev = s["card_device"] or ""
         if not dev:
-            self.notice.emit("Choose the capture card on the Capture page.", "warn", "")
+            self.notice.emit(tr("Choose the capture card on the Capture page."), "warn", "")
             return None
         mode = card_mode(s)
         opts = []
@@ -1432,9 +1608,7 @@ class Engine(QObject):
                 ["-vcodec", "mjpeg"] if fmt == "mjpeg" else ["-pixel_format", fmt])
         else:
             w, h = 1920, 1080                       # as it gives it, made this size
-        res = self._opt("resolution")
-        if res != "native" and int(res) < h:
-            w, h = max(2, int(w * int(res) / h) // 2 * 2), int(res) // 2 * 2
+        w, h = _fit(w, h, self._opt("resolution"))
         # HD cards send BT.709 without saying so; a JPEG picture says what it is
         cm = ":in_color_matrix=bt709:in_range=tv" if mode and mode[3] != "mjpeg" and mode[1] >= 720 else ""
         inputs = ["-thread_queue_size", "1024", "-f", "dshow", "-rtbufsize", "512M", *opts, "-i", f"video={dev}"]
@@ -1489,7 +1663,7 @@ class Engine(QObject):
     def toggle_mute(self):
         muted = not self.s["mic_muted"]
         self.s.set("mic_muted", muted)
-        self.notice.emit("Microphone off" if muted else "Microphone on", "info", "")
+        self.notice.emit(tr("Microphone off") if muted else tr("Microphone on"), "info", "")
         self.stateChanged.emit()
 
     def _mic_gate(self) -> bool:
@@ -1525,7 +1699,7 @@ class Engine(QObject):
         if s["source"] == "window":
             w = sources.find_window(s["window_title"], s["window_exe"])
             if w is None:
-                self.notice.emit("The window to capture isn't open. Choose another one on the Capture page.", "warn", "")
+                self.notice.emit(tr("The window to capture isn't open. Choose another one on the Capture page."), "warn", "")
                 return None
             self._game_window = 0
             return self._window_source(w, fps, cursor, res)
@@ -1533,7 +1707,7 @@ class Engine(QObject):
             return self._region_source(fps, enc, cpu, cursor, res)
         mons = sources.monitors()
         if not mons:
-            self.notice.emit("No display was found to capture.", "bad", "")
+            self.notice.emit(tr("No display was found to capture."), "bad", "")
             return None
         m = mons[min(int(s["monitor"]), len(mons) - 1)]
         self._window_hwnd = 0
@@ -1542,10 +1716,8 @@ class Engine(QObject):
         if game is not None:
             return self._window_source(game, fps, cursor, res)
         w, h = m.width, m.height
-        scaled = res != "native" and int(res) < h
-        if scaled:
-            h2 = int(res)
-            w2 = int(w * h2 / h) // 2 * 2
+        w2, h2 = _fit(w, h, res)
+        scaled = (w2, h2) != (w, h)
         grab = fps if s["vfr"] else _grab_rate(fps)     # variable frame rate has no frame rate filter to thin it
         # Smaller than the screen with the graphics card's encoder: Windows Graphics Capture makes it smaller on the card.
         # Measured (1080p to 720p, 60 fps, NVENC, 6 s): 0.39 s of processor time, against 2.33 s scaled on the processor;
@@ -1586,16 +1758,14 @@ class Engine(QObject):
         Capture when it's made smaller there too (as a whole screen, see _source)."""
         r = self.region()
         if r is None:
-            self.notice.emit("The part of the screen to record isn't on a connected screen. Choose it again on the "
-                             "Capture page.", "warn", "")
+            self.notice.emit(tr("The part of the screen to record isn't on a connected screen. Choose it again on the "
+                             "Capture page."), "warn", "")
             return None
         m, left, top, w, h = r
         self._window_hwnd = 0
         self._game_window = 0
-        scaled = res != "native" and int(res) < h
-        if scaled:
-            h2 = int(res) // 2 * 2
-            w2 = max(2, int(w * h2 / h) // 2 * 2)
+        w2, h2 = _fit(w, h, res)
+        scaled = (w2, h2) != (w, h)
         grab = fps if self.s["vfr"] else _grab_rate(fps)
         if m.adapter == 0 and (not scaled or enc.feed == "sw" or cpu):
             src = (f"ddagrab=output_idx={m.output}:framerate={grab}:draw_mouse={cursor}:offset_x={left}:offset_y={top}"
@@ -1609,9 +1779,8 @@ class Engine(QObject):
     def _window_source(self, w: sources.Window, fps: int, cursor: int, res: str) -> tuple[str, str, tuple[int, int]]:
         """One window, through Windows Graphics Capture: only its own picture, nothing that is on top of it."""
         ww, wh = sources.window_size(w.hwnd)
-        if res != "native" and int(res) < wh:
-            h = int(res)
-            wd = int(ww * h / max(1, wh)) // 2 * 2
+        wd, h = _fit(ww, wh, res)
+        if (wd, h) != (ww, wh):
             size = f":width={wd}:height={h}:resize_mode=scale_aspect"
             ww, wh = wd, h
         else:
@@ -1676,22 +1845,25 @@ class Engine(QObject):
         if self.session is not None:
             return True
         if not self.ready:
-            self.notice.emit("Still checking the graphics card. Try again in a moment.", "info", "")
+            self.notice.emit(tr("Still checking the graphics card. Try again in a moment."), "info", "")
             return False
         self._apply_later = False               # a change waiting for a recording to end: this session has it
         s = self.s
         fps = self.target_fps()
         enc, codec = encoders.choose(s["encoder"], s["codec"])
+        codec, quality = encoders.for_quality(enc, codec, self._opt("quality"))
+        if quality != self._opt("quality"):
+            self._tell_once("lossless", tr("{name} can't record lossless, so it's Near lossless.", name=enc.name), "info")
+        self._lossless = encoders.is_lossless(enc, codec, quality)
         self.encoder, self.codec = enc, codec
         folder = self.buffer_root() / f"s{int(time.time() * 1000)}"
         try:
             folder.mkdir(parents=True, exist_ok=True)
         except OSError:
-            self.notice.emit(f"The replay can't be kept in {folder.parent.parent}. Choose another place in Settings › "
-                             "Instant replay.", "bad", "")
+            self.notice.emit(tr("The replay can't be kept in {parent}. Choose another place in Settings › Instant replay.", parent=folder.parent.parent), "bad", "")
             return False
         if free_space(folder) < 2 * 1024 ** 3:
-            self.notice.emit("There's less than 2 GB free on the drive with the replay buffer. Free some space first.", "bad", "")
+            self.notice.emit(tr("There's less than 2 GB free on the drive with the replay buffer. Free some space first."), "bad", "")
             return False
         self.hub.capturing = True
         self.hub.ensure(True)
@@ -1713,7 +1885,7 @@ class Engine(QObject):
                 err = self.hub.errors.get(key, "")
                 what = {"system": "PC sound", "mic": "The microphone", "mic2": "The second microphone",
                         "card": "The capture card's sound"}[key]
-                self.notice.emit(f"{what} can't be recorded: {err}", "warn", "")
+                self.notice.emit(tr("{what} can't be recorded: {err}", what=what, err=err), "warn", "")
             if cap is not None:
                 fmt, ff = (cap.rate, cap.channels, cap.bits, cap.is_float, cap.align), cap.ffmpeg_format
             elif key in carry:
@@ -1817,18 +1989,17 @@ class Engine(QObject):
         if s["replay_memory"]:
             # in memory: MPEG-TS pieces only (Matroska goes back to write its index at the end, which a pipe can't do)
             if not ts:
-                self._tell_once("memory-format", "AV1, HDR and lossless sound are kept on the disk: instant replay "
-                                                 "can keep only H.264 or HEVC in memory.", "info")
+                self._tell_once("memory-format", tr("AV1, HDR and lossless sound are kept on the disk: instant replay "
+                                                 "can keep only H.264 or HEVC in memory."), "info")
             else:
                 server = mempieces.PieceServer(folder, f"{int(t0_qpc * 1000)}", self.mem, self._mem_lock)
                 if server.failed:
-                    self.notice.emit(f"Instant replay is kept on the disk: {server.failed}", "warn", "")
+                    self.notice.emit(tr("Instant replay is kept on the disk: {failed}", failed=server.failed), "warn", "")
                 else:
                     sess.server = server
                     out_pattern = server.pattern
                     server.start()
         sess.sound = sound
-        quality = self._opt("quality")
         sess.form = (codec, sess.encoder, tuple(plan.size), fps, tuple(titles), quality, bool(s["vfr"]), plan.frames,
                      piece_ext, str(adv.bframes), bool(s["audio_lossless"]))
         # FFmpeg's progress, every second, for the frames written (a warning when the encoder can't keep up)
@@ -1863,7 +2034,7 @@ class Engine(QObject):
                 f.stop()
             if sess.person is not None:
                 sess.person.stop()
-            self.notice.emit(f"FFmpeg couldn't be started: {e}", "bad", "")
+            self.notice.emit(tr("FFmpeg couldn't be started: {e}", e=e), "bad", "")
             return False
         sess.feeds = feeds
         sess.started = time.monotonic()
@@ -1925,9 +2096,9 @@ class Engine(QObject):
             self.stateChanged.emit()
             if not sess.late_said:
                 sess.late_said = True
-                self.notice.emit("Frames are being lost: the encoder can't keep up, so the picture stutters. Try a "
+                self.notice.emit(tr("Frames are being lost: the encoder can't keep up, so the picture stutters. Try a "
                                  "lower frame rate or size, or a quicker setting in Settings › Video › Advanced "
-                                 "encoding.", "warn", "")
+                                 "encoding."), "warn", "")
         elif was and sess.late < BEHIND:
             self.stateChanged.emit()
 
@@ -1969,7 +2140,7 @@ class Engine(QObject):
         sess = self.session
         if sess is None or sess.late < BEHIND:
             return ""
-        return f"Frames are being lost: the encoder is {sess.late:.1f} s behind"
+        return tr("Frames are being lost: the encoder is {late:.1f} s behind", late=sess.late)
 
     def _log_feeds(self, sess: Session):
         """Every few seconds: how each sound feed keeps time (for finding faults afterwards)."""
@@ -2122,10 +2293,14 @@ class Engine(QObject):
                     seg = Segment(parts[0], float(parts[1]), float(parts[2]), folder=sess.folder, t0=sess.t0_qpc)
                     if sess.server is not None:
                         data = self.mem.get(str(sess.folder / seg.name))
-                        if data is None:                # listed, but not all read from its pipe yet
-                            sess.backlog = "".join(x + "\n" for x in lines[n:])
-                            break
-                        seg.size = len(data)
+                        if data is None:
+                            try:                        # a recording's piece, written to the disk
+                                seg.size = (sess.folder / seg.name).stat().st_size
+                            except OSError:             # listed, but not all read from its pipe yet
+                                sess.backlog = "".join(x + "\n" for x in lines[n:])
+                                break
+                        else:
+                            seg.size = len(data)
                     else:
                         try:
                             seg.size = (sess.folder / seg.name).stat().st_size
@@ -2151,6 +2326,10 @@ class Engine(QObject):
                 self._mem_trim(sess)
             if self.recording and not self.paused:
                 self._split_check(sess)
+        if self.recording and sess.server is not None:
+            self._spill(sess, 4)
+        if sess.ticks % 80 == 0 and self.recording:
+            self._rec_note()                            # every 20 s: the programs heard and markers so far
         if sess.ticks % 20 == 0:
             self._log_feeds(sess)
             # what was in the programs' tracks: kept as long as the replay, a recording or one being saved reaches back
@@ -2166,21 +2345,20 @@ class Engine(QObject):
             self._follow_screen(sess)
         if sess.person is not None and sess.person.failed and not self._person_failed:
             self._person_failed = True                  # the camera as it is, until its settings change
-            self.notice.emit(f"The camera's background couldn't be taken out, so it's shown as it is: "
-                             f"{sess.person.failed}", "warn", "")
+            self.notice.emit(tr("The camera's background couldn't be taken out, so it's shown as it is: {failed}", failed=sess.person.failed), "warn", "")
             if not self.recording:
                 self._restart()
             return
         if self.s["source"] == "card" and not sess.cam and not sess.segments and time.monotonic() - sess.started > 8:
-            self.notice.emit("The capture card gave no picture. Is the console on, and is another program using the "
-                             "card?", "warn", "")
+            self.notice.emit(tr("The capture card gave no picture. Is the console on, and is another program using the "
+                             "card?"), "warn", "")
             self.replay_active = False                  # not started again and again: the card is looked at first
             sess.proc.kill()
             return
         if sess.cam and not sess.segments and time.monotonic() - sess.started > 8:
             # FFmpeg waits for the camera's first picture: one that never comes holds everything up
             self._cam_failed = sess.cam
-            self.notice.emit(f"The camera “{sess.cam}” gave no picture, so it's left out. Is another program using it?",
+            self.notice.emit(tr("The camera “{cam}” gave no picture, so it's left out. Is another program using it?", cam=sess.cam),
                              "warn", "")
             sess.proc.kill()
             return
@@ -2214,7 +2392,7 @@ class Engine(QObject):
                     self._earlier.remove(e)
                     self._remove_folder(e.folder)
         if self.recording and free_space(sess.folder) < 1024 ** 3:
-            self.notice.emit("The drive is almost full, so the recording was stopped.", "bad", "")
+            self.notice.emit(tr("The drive is almost full, so the recording was stopped."), "bad", "")
             self.stop_recording()
 
     def _follow_game(self, sess: Session) -> bool:
@@ -2235,7 +2413,7 @@ class Engine(QObject):
         return True
 
     def _crashed(self, sess: Session):
-        err = "\n".join(list(sess.stderr)[-6:]) or "FFmpeg stopped."
+        err = "\n".join(list(sess.stderr)[-6:]) or tr("FFmpeg stopped.")
         quick = time.monotonic() - sess.started < 5
         was_recording = self.recording
         crashlog.write(f"FFmpeg stopped after {time.monotonic() - sess.started:.0f} s "
@@ -2257,7 +2435,9 @@ class Engine(QObject):
             if self.paused:
                 self._pauses[-1][1] = end
             self.paused = False
-            self._save_recording(sess, self._rec_from, end, [tuple(p) for p in self._pauses])
+            mark, self._rec_mark = self._rec_mark, None
+            self._save_recording(sess, self._rec_from, end, [tuple(p) for p in self._pauses], self.rec_sound_only,
+                                 mark, tuple(self._rec_game))
         elif self.replay_active:
             self._carry_sound = dict(sess.sound)
             self._keep(sess)                            # what the replay held stays (it starts again below)
@@ -2273,15 +2453,13 @@ class Engine(QObject):
             return
         card = self.s["card_device"] if self.s["source"] == "card" else ""
         if card and card in err and not (sess.cam and sess.cam in err):
-            self.notice.emit(f"The capture card “{card}” couldn't be opened. Is another program using it? Its picture "
-                             f"setting may not suit it either (Settings › Capture card). ({detail})", "bad", "")
+            self.notice.emit(tr("The capture card “{card}” couldn't be opened. Is another program using it? Its picture setting may not suit it either (Settings › Capture card). ({detail})", card=card, detail=detail), "bad", "")
             self.replay_active = False
             self.stateChanged.emit()
             return
         if sess.cam and not self._cam_failed and ("dshow" in err or "video=" in err or sess.cam in err):
             self._cam_failed = sess.cam
-            self.notice.emit(f"The camera “{sess.cam}” couldn't be opened, so it's left out. Is another program using "
-                             f"it?", "warn", "")
+            self.notice.emit(tr("The camera “{cam}” couldn't be opened, so it's left out. Is another program using it?", cam=sess.cam), "warn", "")
             if self.replay_active:
                 self.replay_active = False
                 QTimer.singleShot(300, self.start_replay)
@@ -2297,13 +2475,13 @@ class Engine(QObject):
             if quick and self.s["encoder"] == "auto" and self.encoder.gpu:
                 # the graphics card's encoder didn't start: next time, the processor
                 self.encoder.works.discard(self.codec)
-            self.notice.emit(f"Capture stopped and is starting again. ({detail})", "warn", "")
+            self.notice.emit(tr("Capture stopped and is starting again. ({detail})", detail=detail), "warn", "")
             self.replay_active = False
             QTimer.singleShot(1500, self.start_replay)
         else:
             self.replay_active = self.replay_starting = False
             self._stop_if_idle()
-            self.notice.emit(f"Capture stopped: {detail}", "bad", "")
+            self.notice.emit(tr("Capture stopped: {detail}", detail=detail), "bad", "")
         self.stateChanged.emit()
 
     # ---------------------------------------------------------------- instant replay
@@ -2320,7 +2498,7 @@ class Engine(QObject):
             if self._pending_clips:
                 self._pending_clips.clear()
                 self.busy_text = ""
-                self.notice.emit("The clip couldn't be saved: capture didn't start again.", "bad", "")
+                self.notice.emit(tr("The clip couldn't be saved: capture didn't start again."), "bad", "")
             self.stateChanged.emit()
             return
         self.replay_active = True
@@ -2340,26 +2518,34 @@ class Engine(QObject):
             return 0.0
         return min(sum(g.end - g.start for g in segs), float(self.s["replay_seconds"]))
 
-    def save_clip(self, seconds: float | None = None):
+    def save_clip(self, seconds: float | None = None, after: int | None = None, auto: str = ""):
+        """seconds: before now (instant replay's length if None); after: then this long after it (the setting if
+        None); auto: what saved it ("loud"), kept in its sidecar."""
         sess = self.session
         restarting = self.replay_starting and bool(self._earlier or self._ending)  # capture starts again: the clip waits
         if not (self.replay_active and sess is not None) and not restarting:
-            self.notice.emit("Instant replay is off, so there's nothing to save. Turn it on first.", "info", "")
+            self.notice.emit(tr("Instant replay is off, so there's nothing to save. Turn it on first."), "info", "")
             return
         fg = sources.foreground()
         title = (sess or self._ending or self._earlier[-1]).source_name
         if self.s["source"] in ("screen", "region") and fg and fg.title and os.getpid() != _pid_of(fg.hwnd):
             title = fg.title
         try:
-            after = max(0, min(60, int(self.s["save_after_s"])))     # what happens next goes in too
+            after = max(0, min(60, int(self.s["save_after_s"] if after is None else after)))  # what happens next too
         except (TypeError, ValueError):
             after = 0
         want = min(float(seconds or self.s["replay_seconds"]), float(self.s["replay_seconds"]))
+        game, game_exe = self.game_now()
         self._pending_clips.append({"at": time.perf_counter() + after, "want": want + after,
-                                    "asked": time.monotonic() + after, "title": title, "exe": fg.exe if fg else ""})
-        if after:
-            self.notice.emit(f"Saving the clip in {after} seconds, with what happens next", "info", "")
-        self.busy_text = "Saving clip…"
+                                    "asked": time.monotonic() + after, "title": title, "exe": fg.exe if fg else "",
+                                    "game": game, "game_exe": game_exe, "auto": auto})
+        if auto == "loud":
+            self.notice.emit(trn("That was loud: saving a clip of it in {n} second",
+                                 "That was loud: saving a clip of it in {n} seconds", after) if after
+                             else tr("That was loud: saving a clip of it"), "info", "")
+        elif after:
+            self.notice.emit(tr("Saving the clip in {after} seconds, with what happens next", after=after), "info", "")
+        self.busy_text = tr("Saving clip…")
         self.stateChanged.emit()
 
     def _save_clip_now(self, sess: Session, c: dict, among: list[Session] | None = None):
@@ -2372,7 +2558,7 @@ class Engine(QObject):
         if segs:
             sess = next((e for e in among if e.folder == segs[-1].folder), sess)
         if not segs:
-            self.notice.emit("There's nothing in the replay yet.", "info", "")
+            self.notice.emit(tr("There's nothing in the replay yet."), "info", "")
             self.busy_text = ""
             return
         out_dir = self.s.output_folder() / "Clips"
@@ -2382,7 +2568,9 @@ class Engine(QObject):
         out = unique(out_dir / f"{safe_name(c['title'])} {stamp}.{ext}", self._claimed)
         markers = _placed(segs, [m for e in among for m in e.markers])
         self._join(sess, segs, out, "clip", {"title": c["title"], "exe": c["exe"], "markers": markers, "tracks": sess.tracks,
-                                             "encoder": sess.encoder})
+                                             "encoder": sess.encoder, "game": c.get("game", ""),
+                                             "game_exe": c.get("game_exe", ""),
+                                             **({"auto": c["auto"]} if c.get("auto") else {})})
 
     @staticmethod
     def _write_sidecar(out: Path, kind: str, meta: dict, segs: list[Segment]):
@@ -2405,7 +2593,8 @@ class Engine(QObject):
         meta["tracks"] = list(sess.tracks)
         if sess.slot_base < 0 or not segs:
             return
-        found = self.hub.programs_in(segs[0].t0 + segs[0].start, segs[-1].t0 + segs[-1].end)
+        found = sess.found if sess.found is not None else \
+            self.hub.programs_in(segs[0].t0 + segs[0].start, segs[-1].t0 + segs[-1].end)
         titles, keep, progs = [], [], []
         for n, title in enumerate(sess.tracks):
             slot = n - sess.slot_base
@@ -2484,6 +2673,7 @@ class Engine(QObject):
         def back():
             self._unpin(names)
             self._claimed.discard(out)
+            self._rec_note_done(self._marks.pop(str(out), None))
             for folder in {g.folder for g in segs}:
                 self._hold(folder, -1)
             if delete_after:
@@ -2493,11 +2683,16 @@ class Engine(QObject):
                 self.busy_text = ""
             if ok:
                 secs = meta["duration"]
-                what = "Clip" if kind == "clip" else "Sound recording" if meta.get("sound_only") else "Recording"
-                self.notice.emit(f"{what} saved: {_length(secs)}", "good", str(out))
+                length = _length(secs)
+                self.notice.emit(tr("Clip saved: {length}", length=length) if kind == "clip" else
+                                 tr("Hindsight closed during a recording. What was recorded is saved: {length}",
+                                    length=length) if meta.get("recovered") else
+                                 tr("Sound recording saved: {length}", length=length) if meta.get("sound_only") else
+                                 tr("Recording saved: {length}", length=length), "good", str(out))
                 self.saved.emit(str(out), kind)
             else:
-                self.notice.emit(f"The {kind} couldn't be saved. {err}", "bad", "")
+                self.notice.emit((tr("The clip couldn't be saved. {err}", err=err) if kind == "clip" else
+                                  tr("The recording couldn't be saved. {err}", err=err)), "bad", "")
             self.stateChanged.emit()
 
         self._done.emit(back)
@@ -2570,8 +2765,8 @@ class Engine(QObject):
         if self.recording or self.stopping:
             return
         if sound_only and not any(_source_on(self.s, k) for k in SOURCES):
-            self.notice.emit("There's no sound to record: PC sound and the microphone are off. Turn one on in "
-                             "Settings › Sound.", "warn", "")
+            self.notice.emit(tr("There's no sound to record: PC sound and the microphone are off. Turn one on in "
+                             "Settings › Sound."), "warn", "")
             return
         if not self._start_session():
             return
@@ -2584,12 +2779,73 @@ class Engine(QObject):
         self._pauses = []
         self.record_started = time.monotonic()
         self._rec_from = max(0.0, sess.now() - 0.2)
-        self.notice.emit("Recording sound only" if sound_only else "Recording", "info", "")
+        self._rec_game = self.game_now()        # the game it's of, as it starts (it may close before it's saved)
+        self._rec_wall = time.time()
+        self._rec_mark = sess.folder / f"recording-{int(self._rec_wall * 1000)}-1.json"
+        if sess.server is not None:
+            # instant replay in memory: a recording goes on the disk as it's made (in memory, a long one would lose
+            # its start once the memory chosen is full, and a crash would lose all of it)
+            sess.server.to_disk = True
+            self._spill(sess)
+        self._rec_note()
+        self.notice.emit(tr("Recording sound only") if sound_only else tr("Recording"), "info", "")
         self.stateChanged.emit()
+
+    def _spill(self, sess: Session, last: int = 0):
+        """Instant replay in memory, while recording: the recording's pieces that are still in memory (those made
+        before it started, and listed late: only the last few are looked at then) are written to the disk."""
+        if sess.server is None or not self.mem:
+            return
+        for g in sess.segments[-last:] if last else sess.segments:
+            key = str(sess.folder / g.name)
+            if g.end <= self._rec_from - sess.piece or key not in self.mem:
+                continue
+            try:
+                part = key + ".part"
+                with open(part, "wb") as fh:
+                    fh.write(self.mem[key])
+                os.replace(part, key)
+            except OSError:
+                continue
+            with self._mem_lock:
+                self.mem.pop(key, None)
+
+    def _rec_note(self, to: float | None = None):
+        """A note beside the recording's pieces, written again at each pause, part and every few seconds: if Hindsight
+        closes before the recording is saved (a crash, the PC turned off), the next start saves it from them
+        (recover_recordings). It goes once the recording is saved."""
+        sess, path = self.session, getattr(self, "_rec_mark", None)
+        if sess is None or path is None:
+            return
+        found = self.hub.programs_in(sess.t0_qpc + self._rec_from, time.perf_counter()) if sess.slot_base >= 0 else {}
+        exes = {e.lower() for _, es in found.values() for e in es}
+        data = {"from": self._rec_from, "to": to, "pauses": [list(p) for p in self._pauses],
+                "sound_only": self.rec_sound_only, "game": list(self._rec_game),
+                "started": time.time() - (sess.now() - self._rec_from),        # (this part's start)
+                "title": sess.source_name, "encoder": sess.encoder, "tracks": list(sess.tracks),
+                "slot_base": sess.slot_base, "fps": sess.fps, "flac": bool(sess.form and sess.form[-1]),
+                "markers": [m - sess.t0_qpc for m in sess.markers if m - sess.t0_qpc >= self._rec_from - 1],
+                "programs": {str(k): [list(n), list(e)] for k, (n, e) in found.items()},
+                "paths": {e: self.hub.paths.get(e, "") for e in exes}}
+        try:
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data), encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError:
+            pass
+
+    def _rec_note_done(self, path: Path | None):
+        if path is not None:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
 
     def stop_recording(self):
         if not self.recording:
             return
+        self.timer_stop_at = 0.0                        # stopped (by the timer or not): its stop is done with
+        self._rec_timer_update()
         sess = self.session
         self.recording = False
         if sess is None:
@@ -2599,13 +2855,18 @@ class Engine(QObject):
             self._pauses[-1][1] = rec_to
         self.paused = False
         pauses = [tuple(p) for p in self._pauses]
-        self.busy_text = "Saving recording…"
+        self.busy_text = tr("Saving recording…")
+        self._rec_note(to=rec_to)
+        mark, self._rec_mark = self._rec_mark, None
+        if sess.server is not None:
+            sess.server.to_disk = False
+        game = tuple(self._rec_game)
         if self.replay_active:
             # the piece being written is waited for, then joined. Till then the capture isn't stopped or started
             # again (a setting changed, instant replay turned off), and its folder stays if FFmpeg stops: any of
             # those would take the recording's pieces with it
             job = {"sess": sess, "from": rec_from, "to": rec_to, "pauses": pauses, "sound_only": self.rec_sound_only,
-                   "pins": self._paths([g for g in sess.segments if g.end > rec_from])}
+                   "pins": self._paths([g for g in sess.segments if g.end > rec_from]), "mark": mark, "game": game}
             self._rec_waiting.append(job)
             self._hold(sess.folder, 1)
             self._pin(job["pins"])
@@ -2613,7 +2874,7 @@ class Engine(QObject):
         else:
             self.stopping = True
             only = self.rec_sound_only
-            self._stop_session(lambda s: self._save_recording(s, rec_from, rec_to, pauses, only))
+            self._stop_session(lambda s: self._save_recording(s, rec_from, rec_to, pauses, only, mark, game))
         self.stateChanged.emit()
 
     def _save_waiting(self, job: dict):
@@ -2624,7 +2885,8 @@ class Engine(QObject):
         if self.session is sess:
             self._read_list(sess)
         segs = _kept([g for g in sess.segments if g.end > job["from"] and g.start < job["to"]], job["pauses"])
-        self._join_recording(sess, segs, delete_after=False, sound_only=job.get("sound_only", False))
+        self._join_recording(sess, segs, delete_after=False, sound_only=job.get("sound_only", False),
+                             mark=job.get("mark"), game=job.get("game"))
         self._hold(sess.folder, -1)
         self._unpin(job["pins"])
         if self._rec_waiting:
@@ -2633,21 +2895,16 @@ class Engine(QObject):
         if self._apply_later and not self.recording:
             self._restart()                         # what was changed while recording
 
-    def _save_recording(self, sess: Session, rec_from: float, rec_to: float, pauses=(), sound_only: bool = False):
+    def _save_recording(self, sess: Session, rec_from: float, rec_to: float, pauses=(), sound_only: bool = False,
+                        mark: Path | None = None, game=None):
         self.stopping = False
         if sess is None:
             return
         segs = _kept([g for g in sess.segments if g.end > rec_from and g.start < rec_to + sess.piece], pauses)
-        self._join_recording(sess, segs, delete_after=True, sound_only=sound_only)
+        self._join_recording(sess, segs, delete_after=True, sound_only=sound_only, mark=mark, game=game)
 
-    def _join_recording(self, sess: Session, segs: list[Segment], delete_after: bool, sound_only: bool = False):
-        if not segs:
-            self.busy_text = ""
-            self.notice.emit("The recording was too short to keep.", "info", "")
-            if delete_after:
-                self._remove_folder(sess.folder)
-            self.stateChanged.emit()
-            return
+    def _recording_file(self, sess: Session, sound_only: bool, when: float | None = None) -> Path:
+        """Where a recording goes: Recordings, named after what was captured and when."""
         out_dir = self.s.output_folder() / "Recordings"
         out_dir.mkdir(parents=True, exist_ok=True)
         if sound_only:
@@ -2655,12 +2912,83 @@ class Engine(QObject):
             ext = "mka" if sess.form and sess.form[-1] else "m4a"
         else:
             ext = "mkv" if self.s["container"] == "mkv" else "mp4"
-        out = unique(out_dir / f"{safe_name(sess.source_name)} {time.strftime('%Y-%m-%d %H-%M-%S')}.{ext}", self._claimed)
-        markers = _placed(segs, sess.markers)
-        meta = {"title": sess.source_name, "markers": markers, "tracks": sess.tracks, "encoder": sess.encoder}
+        stamp = time.strftime('%Y-%m-%d %H-%M-%S', time.localtime(when) if when else time.localtime())
+        return unique(out_dir / f"{safe_name(sess.source_name)} {stamp}.{ext}", self._claimed)
+
+    def _recording_meta(self, sess: Session, segs: list[Segment], sound_only: bool, game=None) -> dict:
+        meta = {"title": sess.source_name, "markers": _placed(segs, sess.markers), "tracks": sess.tracks,
+                "encoder": sess.encoder}
+        game = tuple(game) if game else getattr(self, "_rec_game", ("", ""))
+        if game and game[0]:
+            meta["game"], meta["game_exe"] = game
         if sound_only:
             meta["sound_only"] = True
+        return meta
+
+    def _join_recording(self, sess: Session, segs: list[Segment], delete_after: bool, sound_only: bool = False,
+                        mark: Path | None = None, game=None):
+        if not segs:
+            self.busy_text = ""
+            self.notice.emit(tr("The recording was too short to keep."), "info", "")
+            self._rec_note_done(mark)
+            if delete_after:
+                self._remove_folder(sess.folder)
+            self.stateChanged.emit()
+            return
+        out = self._recording_file(sess, sound_only)
+        meta = self._recording_meta(sess, segs, sound_only, game)
+        if mark is not None:
+            self._marks[str(out)] = mark                # its note goes once it's saved
         self._join(sess, segs, out, "recording", meta, delete_after=delete_after)
+
+    # ---------------------------------------------------------------- after a crash
+    def recover_recordings(self, root: Path):
+        """Hindsight closed during a recording (a crash, the PC turned off), or before one was saved: its pieces are
+        still in a capture folder of the last run, with the note _rec_note keeps. They're saved now as the recording
+        would have been (named after when it ended), and the folder goes once that's done. Runs at the start,
+        before the old capture folders are cleaned away; FFmpeg of the last run is stopped already."""
+        try:
+            folders = [Path(e.path) for e in os.scandir(root)
+                       if e.is_dir(follow_symlinks=False) and re.fullmatch(r"s\d+", e.name)]
+        except OSError:
+            return
+        for folder in folders:
+            notes = sorted(folder.glob("recording-*.json"))
+            if not notes:
+                continue
+            listed = _listed(folder)
+            started = 0
+            for note in notes:
+                try:
+                    d = json.loads(note.read_text(encoding="utf-8"))
+                    rec_from, to = float(d["from"]), d.get("to")
+                    pauses = [(float(a), None if b is None else float(b)) for a, b in d.get("pauses", [])]
+                except (OSError, ValueError, KeyError, TypeError):
+                    self._rec_note_done(note)
+                    continue
+                sess = Session(folder=folder, t0_qpc=0.0, t0_wall_us=0, source_name=str(d.get("title", "")),
+                               encoder=str(d.get("encoder", "")), tracks=list(d.get("tracks", [])),
+                               fps=int(d.get("fps") or 60), form=(bool(d.get("flac")),),
+                               slot_base=int(d.get("slot_base", -1)), markers=[float(m) for m in d.get("markers", [])])
+                sess.found = {int(k): (list(v[0]), list(v[1])) for k, v in d.get("programs", {}).items()}
+                for e, p in d.get("paths", {}).items():
+                    self.hub.paths.setdefault(e, p)
+                piece = max((g.end - g.start for g in listed), default=SEGMENT)
+                segs = _kept([g for g in listed if g.end > rec_from and (to is None or g.start < float(to) + piece)],
+                             pauses)
+                if not segs:
+                    self._rec_note_done(note)
+                    continue
+                sound_only = bool(d.get("sound_only"))
+                started = d.get("started")              # named as it would have been: when it ended
+                out = self._recording_file(sess, sound_only, started + segs[-1].end - rec_from if started else None)
+                meta = self._recording_meta(sess, segs, sound_only, d.get("game") or ("", ""))
+                meta["recovered"] = True
+                self._marks[str(out)] = note
+                self._join(sess, segs, out, "recording", meta, delete_after=True)
+                started += 1
+            if not started:
+                shutil.rmtree(folder, ignore_errors=True)
 
     def recorded_size_text(self) -> str:
         sess = self.session
@@ -2684,8 +3012,9 @@ class Engine(QObject):
         if not over or not part:
             return
         pauses = [tuple(p) for p in self._pauses]           # all ended: it isn't paused now
+        self._rec_note(to=boundary)
         job = {"sess": sess, "from": self._rec_from, "to": boundary, "pauses": pauses, "sound_only": self.rec_sound_only,
-               "pins": self._paths(part)}
+               "pins": self._paths(part), "mark": self._rec_mark, "game": tuple(self._rec_game)}
         self._rec_waiting.append(job)
         self._hold(sess.folder, 1)
         self._pin(job["pins"])
@@ -2693,9 +3022,69 @@ class Engine(QObject):
         self._rec_from = boundary
         self._pauses = []
         self.rec_part += 1
-        self.notice.emit(f"Part {self.rec_part - 1} of the recording is being saved; part {self.rec_part} goes on.",
+        self._rec_mark = sess.folder / f"recording-{int(self._rec_wall * 1000)}-{self.rec_part}.json"
+        self._rec_note()
+        self.notice.emit(tr("Part {value} of the recording is being saved; part {rec_part} goes on.", value=self.rec_part - 1, rec_part=self.rec_part),
                          "info", "")
         QTimer.singleShot(100, lambda: self._save_waiting(job))
+
+    # ---------------------------------------------------------------- recording on a timer
+    def record_for(self, seconds: float):
+        """Records now (if it isn't already) and stops by itself after this long."""
+        if not self.recording:
+            self.start_recording()
+            if not self.recording:
+                return
+        self.timer_stop_at = time.monotonic() + max(1.0, float(seconds))
+        self._rec_timer_update()
+        self.notice.emit(tr("Recording stops by itself at {strftime}", strftime=time.strftime('%H:%M', time.localtime(time.time() + seconds))),
+                         "info", "")
+        self.stateChanged.emit()
+
+    def record_at(self, when: float, length: float = 0.0):
+        """A recording that starts by itself at `when` (time.time()), for `length` seconds (0: until it's stopped)."""
+        self.timer_start_at, self.timer_length = float(when), max(0.0, float(length))
+        self._rec_timer_update()
+        self.notice.emit(tr("Recording starts by itself at {strftime}", strftime=time.strftime('%H:%M', time.localtime(when))), "info", "")
+        self.stateChanged.emit()
+
+    def cancel_timer(self):
+        self.timer_start_at = self.timer_length = self.timer_stop_at = 0.0
+        self._rec_timer_update()
+        self.stateChanged.emit()
+
+    def timer_text(self) -> str:
+        """"Stops at 21:30" / "Starts at 21:00, for 1 hour" / "" (no timer)."""
+        hm = lambda t: time.strftime("%H:%M", time.localtime(t))        # noqa: E731
+        if self.recording and self.timer_stop_at:
+            return tr("Stops by itself at {hm}", hm=hm(time.time() + self.timer_stop_at - time.monotonic()))
+        if self.timer_start_at:
+            n = self.timer_length
+            return tr("Starts by itself at {hm}", hm=hm(self.timer_start_at)) + (tr(", for {length_words}", length_words=_length_words(n)) if n else "")
+        return ""
+
+    def _rec_timer_update(self):
+        if self.timer_start_at or self.timer_stop_at:
+            self._rec_timer.start()
+        else:
+            self._rec_timer.stop()
+
+    def _rec_timer_check(self):
+        if self.timer_stop_at and self.recording and time.monotonic() >= self.timer_stop_at:
+            self.timer_stop_at = 0.0
+            self.stop_recording()
+            self.notice.emit(tr("The timer stopped the recording"), "info", "")
+        elif self.timer_stop_at and not self.recording:
+            self.timer_stop_at = 0.0                    # stopped some other way
+        if self.timer_start_at and time.time() >= self.timer_start_at:
+            length = self.timer_length
+            self.timer_start_at = self.timer_length = 0.0
+            if not self.recording:
+                self.start_recording()
+            if self.recording and length:
+                self.timer_stop_at = time.monotonic() + length
+        self._rec_timer_update()
+        self.stateChanged.emit()
 
     def recorded_seconds(self) -> float:
         """How long the recording is so far, without its pauses."""
@@ -2711,27 +3100,83 @@ class Engine(QObject):
         (to the second: the recording is made of one-second pieces)."""
         sess = self.session
         if not self.recording or sess is None:
-            self.notice.emit("Pausing is for recordings. Start one first.", "info", "")
+            self.notice.emit(tr("Pausing is for recordings. Start one first."), "info", "")
             return
         now = sess.now()
         if self.paused:
             self._pauses[-1][1] = now
             self.paused = False
-            self.notice.emit("Recording again", "info", "")
+            self.notice.emit(tr("Recording again"), "info", "")
         else:
             self._pauses.append([now, None])
             self.paused = True
-            self.notice.emit("Recording paused", "info", "")
+            self.notice.emit(tr("Recording paused"), "info", "")
+        self._rec_note()
         self.stateChanged.emit()
 
     # ---------------------------------------------------------------- markers and pictures
+    # ---------------------------------------------------------------- clips from loud moments
+    def _loud_update(self):
+        self._loud.clear()
+        if self.s["auto_clip"]:
+            self._loud_timer.start()
+        else:
+            self._loud_timer.stop()
+
+    def _loud_level(self, key: str) -> float | None:
+        """How loud a sound is now: the microphone's (when it's heard in recordings) or the PC's (not while Hindsight
+        is in front: that's its own playing). None: not listened to now."""
+        if key == "mic":
+            if not self.s["mic"] or not self._mic_gate():
+                return None
+        elif not self.s["system_audio"] or self.s["system_muted"] or \
+                _pid_of(ctypes.windll.user32.GetForegroundWindow()) == os.getpid():
+            return None
+        cap = self.hub.get(key)
+        if cap is None:
+            return None
+        try:
+            v = cap.loudness() if isinstance(cap, audio.AppMix) else cap.meter().momentary
+        except Exception:
+            return None
+        return max(-150.0, float(v))
+
+    def _loud_tick(self):
+        if not (self.replay_active and self.session is not None) or self.replay_starting:
+            return
+        src = self.s["auto_clip_source"] or "either"
+        keys = ("mic",) if src == "mic" else ("system",) if src == "pc" else ("mic", "system")
+        try:
+            secs = max(10, min(120, int(self.s["auto_clip_seconds"] or 30)))
+        except (TypeError, ValueError):
+            secs = 30
+        margin = loud.SENSITIVITY.get(self.s["auto_clip_sensitivity"], loud.SENSITIVITY["medium"])
+        t = time.monotonic()
+        for key in keys:
+            det = self._loud.get(key)
+            if det is None:
+                det = self._loud[key] = loud.Detector(margin, secs, self._loud_timer.interval() / 1000)
+            det.margin, det.cooldown = margin, secs
+            if det.feed(self._loud_level(key), t):
+                for other in self._loud.values():           # one clip for one moment, whichever sound heard it
+                    other.quiet_until = det.quiet_until
+                self.loud_moment(secs)
+                return
+
+    def loud_moment(self, secs: int = 30):
+        """It got loud: a marker where, and a clip around it (two thirds before, a third after)."""
+        after = max(3, round(secs / 3))
+        if self.session is not None:
+            self.session.markers.append(time.perf_counter() - loud.HOLD)
+        self.save_clip(secs - after, after=after, auto="loud")
+
     def add_marker(self):
         sess = self.session
         if sess is None:
-            self.notice.emit("Markers are for recordings and instant replay.", "info", "")
+            self.notice.emit(tr("Markers are for recordings and instant replay."), "info", "")
             return
         sess.markers.append(time.perf_counter())
-        self.notice.emit("Moment marked", "good", "")
+        self.notice.emit(tr("Moment marked"), "good", "")
 
     def screenshot(self):
         s = self.s
@@ -2758,7 +3203,7 @@ class Engine(QObject):
                 if m.adapter == 0:
                     srcs.append(f"ddagrab=output_idx={m.output}:framerate=10:draw_mouse=0")
         if not srcs:
-            self.notice.emit("There's nothing to take a picture of.", "warn", "")
+            self.notice.emit(tr("There's nothing to take a picture of."), "warn", "")
             return
 
         def work():
@@ -2776,10 +3221,10 @@ class Engine(QObject):
 
             def back():
                 if ok:
-                    self.notice.emit("Screenshot saved", "good", str(out))
+                    self.notice.emit(tr("Screenshot saved"), "good", str(out))
                     self.saved.emit(str(out), "screenshot")
                 else:
-                    self.notice.emit("The screenshot couldn't be taken.", "bad", "")
+                    self.notice.emit(tr("The screenshot couldn't be taken."), "bad", "")
             self._done.emit(back)
 
         threading.Thread(target=work, daemon=True).start()
@@ -2804,9 +3249,11 @@ class Engine(QObject):
             self._person_failed = False
         if key == "game_profiles":
             self._profile_check()
+        if key.startswith("auto_clip"):
+            self._loud_update()
         restart = key in RESTARTS
-        if key in ("encoder", "codec"):
-            self.encoder, self.codec = encoders.choose(self.s["encoder"], self.s["codec"])
+        if key in ("encoder", "codec", "quality"):
+            self._shown_format()
             self.stateChanged.emit()
         if not restart or self.session is None:
             return
@@ -2816,7 +3263,7 @@ class Engine(QObject):
             if not self._apply_later:
                 self._apply_later = True
                 if self.recording:
-                    self.notice.emit("The change applies when this recording ends.", "info", "")
+                    self.notice.emit(tr("The change applies when this recording ends."), "info", "")
             return
         self._restart()
 
@@ -2863,6 +3310,7 @@ class Engine(QObject):
         couldn't start (the window to capture isn't open)."""
         v = _With(self.s, changes)
         enc, codec = encoders.choose(v["encoder"], v["codec"])
+        codec, quality = encoders.for_quality(enc, codec, self._opt("quality", v))
         fps = self.target_fps(v)
         cam = v["webcam"] or ""
         cam = "" if not cam or cam == self._cam_failed else cam
@@ -2907,7 +3355,7 @@ class Engine(QObject):
         labels = [k for k in SOURCES if _source_on(v, k) or k in sound]
         titles = _track_titles(labels, bool(v["separate_tracks"]), _own_tracks(v))
         ext = "ts" if codec in ("h264", "hevc") and frames != "hdr" and not v["audio_lossless"] else "mkv"
-        return (codec, encoders.summary(enc, codec), tuple(size), fps, tuple(titles), self._opt("quality", v),
+        return (codec, encoders.summary(enc, codec), tuple(size), fps, tuple(titles), quality,
                 bool(v["vfr"]),
                 frames, ext, str(encoders.Advanced.of(v).bframes), bool(v["audio_lossless"]))
 
@@ -2925,14 +3373,14 @@ class Engine(QObject):
         if form == sess.form:
             return 0.0, ""
         if form is None:
-            why = "The window to capture isn't open, so capture stops and instant replay"
+            why = tr("The window to capture isn't open, so capture stops.")
         else:
             # what differs first, in the order the form has it (see _start_session)
-            words = ["Another codec", "Another encoder", "A new picture size", "A new frame rate", "Other sound tracks",
-                     "Another quality", "A frame rate that changes" if form[6] else "A steady frame rate",
-                     "The camera, or how the screens are put together,", "Another kind of piece"]
+            words = [tr("Another codec"), tr("Another encoder"), tr("A new picture size"), tr("A new frame rate"), tr("Other sound tracks"),
+                     tr("Another quality"), tr("A frame rate that changes") if form[6] else tr("A steady frame rate"),
+                     tr("A change to the camera or to how the screens are put together"), tr("Another kind of piece")]
             i = next((i for i, (a, b) in enumerate(zip(form, sess.form)) if a != b), len(words) - 1)
-            why = f"{words[min(i, len(words) - 1)]} can't be joined to what instant replay holds, so the replay"
+            why = tr("{words} can't be joined to what instant replay holds.", words=words[min(i, len(words) - 1)])
         return self.buffered_seconds(), why
 
     def shutdown(self):
@@ -2953,32 +3401,45 @@ class Engine(QObject):
             for f in sess.feeds:
                 f.stop()
             self._read_list(sess)
+        keep = set()                                    # folders of recordings not saved: the next start saves them
         for w in waiting:
             g = w["sess"]
-            self._join_now(g, _kept([x for x in g.segments if x.end > w["from"] and x.start < w["to"]], w["pauses"]))
+            if not self._join_now(g, _kept([x for x in g.segments if x.end > w["from"] and x.start < w["to"]],
+                                           w["pauses"]), w.get("sound_only", False), w.get("game"), w.get("mark")):
+                keep.add(g.folder)
         if sess is not None and self.recording:
             if self.paused and self._pauses:
                 self._pauses[-1][1] = sess.now()
-            self._join_now(sess, _kept([g for g in sess.segments if g.end > self._rec_from],
-                                       [tuple(p) for p in self._pauses]))
+            if not self._join_now(sess, _kept([g for g in sess.segments if g.end > self._rec_from],
+                                              [tuple(p) for p in self._pauses]),
+                                  self.rec_sound_only, self._rec_game, self._rec_mark):
+                keep.add(sess.folder)
         self.recording = False
+        keep |= {m.parent for m in self._marks.values()}   # still being joined (past the wait): saved next time
         for folder in ({w["sess"].folder for w in waiting} | {e.folder for e in self._earlier}
-                       | {e.folder for e in (sess, self._ending) if e is not None}):
+                       | {e.folder for e in (sess, self._ending) if e is not None}) - keep:
             shutil.rmtree(folder, ignore_errors=True)
         self.hub.close()
 
-    def _join_now(self, sess: Session, segs: list[Segment]):
-        """Quitting: a recording joined at once, on this thread."""
+    def _join_now(self, sess: Session, segs: list[Segment], sound_only: bool = False, game=None,
+                  mark: Path | None = None) -> bool:
+        """Quitting: a recording joined at once, on this thread. False if it couldn't be: its note and pieces stay,
+        and the next start saves it (recover_recordings)."""
         if not segs:
-            return
-        out_dir = self.s.output_folder() / "Recordings"
-        out_dir.mkdir(parents=True, exist_ok=True)
-        ext = "mkv" if self.s["container"] == "mkv" else "mp4"
-        out = unique(out_dir / f"{safe_name(sess.source_name)} {time.strftime('%Y-%m-%d %H-%M-%S')}.{ext}", self._claimed)
+            self._rec_note_done(mark)
+            return True
+        out = self._recording_file(sess, sound_only)
         self._claimed.add(out)
-        meta = {"title": sess.source_name, "tracks": sess.tracks, "encoder": sess.encoder,
-                "markers": _placed(segs, sess.markers)}
+        meta = self._recording_meta(sess, segs, sound_only, game)
         self._clip_tracks(sess, segs, meta)
+        for k in self._paths(segs):                     # instant replay in memory: its last pieces
+            data = self.mem.get(k)
+            if data is not None and not os.path.exists(k):
+                try:
+                    with open(k, "wb") as fh:
+                        fh.write(data)
+                except OSError:
+                    pass
         r = None
         for faststart in (False, True):
             try:
@@ -2986,10 +3447,13 @@ class Engine(QObject):
                                    creationflags=paths.no_window())
             except OSError:
                 r = None
-            if (r is not None and r.returncode == 0) or ext != "mp4":
+            if (r is not None and r.returncode == 0) or out.suffix.lower() != ".mp4":
                 break
-        if r is not None and r.returncode == 0 and out.exists():
+        ok = r is not None and r.returncode == 0 and out.exists()
+        if ok:
             self._write_sidecar(out, "recording", meta, segs)
+            self._rec_note_done(mark)
+        return ok
 
 
 def _kept(segs: list, pauses) -> list:
@@ -3016,6 +3480,19 @@ def _placed(segs: list, markers: list) -> list:
     return out
 
 
+NOT_GAMES = {"explorer.exe", "searchhost.exe", "startmenuexperiencehost.exe", "shellexperiencehost.exe",
+             "textinputhost.exe", "applicationframehost.exe", "lockapp.exe"}      # the desktop's own windows
+
+
+def _length_words(seconds: float) -> str:
+    m = int(round(seconds / 60))
+    if m >= 60 and m % 60 == 0:
+        return trn("{n} hour", "{n} hours", m // 60)
+    if m >= 60:
+        return tr("{h} h {m} min", h=m // 60, m=m % 60)
+    return trn("{n} minute", "{n} minutes", m)
+
+
 def _pid_of(hwnd: int) -> int:
     pid = wintypes.DWORD()
     ctypes.windll.user32.GetWindowThreadProcessId(wintypes.HWND(hwnd), ctypes.byref(pid))
@@ -3030,4 +3507,4 @@ def _length(secs: float) -> str:
     s = int(round(secs))
     if s < 60:
         return f"{s} s"
-    return f"{s // 60} min {s % 60:02d} s" if s < 3600 else f"{s // 3600} h {s // 60 % 60:02d} min"
+    return tr("{value} min {value2:02d} s", value=s // 60, value2=s % 60) if s < 3600 else tr("{value} h {value2:02d} min", value=s // 3600, value2=s // 60 % 60)

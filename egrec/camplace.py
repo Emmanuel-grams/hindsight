@@ -7,6 +7,7 @@ from PySide6.QtGui import QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QWidget
 
 from . import eg_theme as theme
+from .i18n import tr
 
 SNAP = 0.05          # this near a corner or an edge's middle, it goes there
 
@@ -19,8 +20,8 @@ class CamPlace(QWidget):
         self.s = s
         self.setFixedSize(256, 144)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.setAccessibleName("The camera's place")
-        self.setToolTip("Drag the camera where you want it. Arrow keys move it too (Shift: a little).")
+        self.setAccessibleName(tr("The camera's place"))
+        self.setToolTip(tr("Drag the camera where you want it. Arrow keys move it too (Shift: a little)."))
         self.setCursor(Qt.CursorShape.OpenHandCursor)
         self.fx, self.fy = 1.0, 1.0
         self._grab: QPointF | None = None

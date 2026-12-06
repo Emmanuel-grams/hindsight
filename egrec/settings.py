@@ -7,7 +7,7 @@ import os
 from PySide6.QtCore import QObject, QTimer, Signal
 
 from . import paths
-from .hotkeys import ACTIONS
+from .hotkeys import ACTIONS, OLD_DEFAULTS
 
 DEFAULTS = {
     # appearance
@@ -34,6 +34,7 @@ DEFAULTS = {
     "card_sound": True,             # its sound on a track of its own (and in the mix)
     "card_audio": "",               # the Windows recording device its sound comes in on
     "card_volume": 100,
+    "card_muted": False,            # its track silent (the Capture page's mute button): nothing restarts
     "card_monitor": False,          # hear it on Windows' default output while capture runs
     # webcam in a corner
     "webcam": "",                   # DirectShow camera name; "" = none
@@ -48,7 +49,8 @@ DEFAULTS = {
     "webcam_key": "off",            # its background taken out: off | green (a green screen) | wall (a plain wall)
                                     # | person (anything behind you, by a person model: personkey)
     "webcam_wall_at": 0.0,          # when the wall's picture was taken (camera.wall_path)
-    "resolution": "native",         # native | 2160 | 1440 | 1080 | 720
+    "resolution": "native",         # native | 2160 | 1440 | 1080 | 720 | custom
+    "custom_size": "1600x900",      # Size › Custom: the picture fits inside it, keeping its shape (engine._fit)
     "cursor": True,
     "show_clicks": False,           # for tutorials: a ring where you click, in recordings of a screen
     "show_keys": False,             # and the keys you press, in a corner
@@ -63,7 +65,7 @@ DEFAULTS = {
     # encoding
     "encoder": "auto",              # auto | nvenc | amf | qsv | x264
     "codec": "h264",                # h264 | hevc | av1
-    "quality": "high",              # standard | high | very_high | near_lossless
+    "quality": "high",              # standard | high | very_high | near_lossless | lossless
     "container": "mp4",             # mp4 | mkv
     "rate_control": "quality",      # Advanced encoding: quality | vbr (around a bitrate) | cbr (a steady bitrate)
     "enc_mbps": 20,                 # the bitrate, for vbr and cbr
@@ -76,6 +78,8 @@ DEFAULTS = {
     "audio_lossless": False,        # FLAC instead of AAC: the sound as captured, about five times larger
     # sound
     "system_audio": True,
+    "system_muted": False,          # PC sound's mute button: silence on its track (and the game's and programs'), the
+                                    # capture goes on as it is
     "system_device": "",            # "" = Windows' default output
     "system_volume": 100,
     "mic": True,
@@ -94,6 +98,7 @@ DEFAULTS = {
     "mic2": False,                  # a second microphone: on a track of its own, and in the mix
     "mic2_device": "",
     "mic2_volume": 100,
+    "mic2_muted": False,
     "sync_system_ms": 0,            # moved in time in recordings (+ later, - earlier): PC sound (with the game's and
     "sync_mic_ms": 0,               # programs' tracks), the microphone, the second one, the camera's picture
     "sync_mic2_ms": 0,
@@ -110,12 +115,17 @@ DEFAULTS = {
     "app_tracks": [],               # (once: programs chosen for tracks of their own; they move to app_volumes as added)
     "app_volumes": [],              # programs turned up, down or off in recordings: [{"exe", "name", "volume" (%), "on",
                                     # "added", "path"}]
+    "sound_filters": {},            # each sound's own filters, like OBS's (egrec/filters.py): {source: [filter]}
     # instant replay
     "replay_on_start": True,
     "replay_seconds": 120,
     "replay_memory": False,         # instant replay's pieces kept in memory, not on the disk
     "replay_memory_gb": 2,          # up to this much (1 to 4)
     "save_after_s": 0,              # a clip keeps this many seconds after its key too ("what happened next")
+    "auto_clip": False,             # a clip saves itself when it gets loud (egrec/loud.py): a shout, an explosion
+    "auto_clip_source": "either",   # what is listened to: mic | pc | either
+    "auto_clip_sensitivity": "medium",  # low | medium | high: how much louder than usual counts
+    "auto_clip_seconds": 30,        # how long those clips are: two thirds before the moment, a third after
     "play_mode": "off",             # off | replay (instant replay only while a game runs) | record (each game recorded)
     "games_skip": "",               # program files never counted as games, separated by commas
     "games_add": "",                # program files always counted as games while they run, even in a window
@@ -133,8 +143,11 @@ DEFAULTS = {
     # behaviour
     "close_to_tray": True,
     "start_with_windows": False,
-    "start_minimized": False,
+    "start_minimized": True,        # started with Windows: in the tray, no window (what the installer promises)
     "notify_overlay": True,
+    "fps_counter": False,           # the frame-rate counter in a corner (egrec/fps.py)
+    "fps_corner": "top_left",       # top_left | top_right | bottom_left | bottom_right
+    "language": "",                 # "" the language of Windows | en | es | pt-BR | fr | de (from the next start)
     "notify_sound": True,
     # microphone page
     "mictest_mode": 1,              # 0 shared, 1 raw (no Windows effects), 2 exclusive
@@ -146,6 +159,8 @@ DEFAULTS = {
     "preview_large": False,         # the Capture page's preview, large across the page
     "update_check": False,          # ask once a day whether there's a newer Hindsight
     "update_seen": "",
+    "update_auto": True,            # a newer version downloaded, checked and installed by itself (when Hindsight starts)
+    "update_ready": {},             # one downloaded and checked: {"version", "file", "size", "sha256", "page", "tried"}
     # saving a part (the last choices)
     "export_preset": "copy",        # copy | high | share | gif
     "export_target": "discord",     # exporter.TARGETS
@@ -166,10 +181,15 @@ DEFAULTS = {
     "editor_fold_zoom": False,      # the clip editor's folding sections, open or closed
     "editor_fold_colour": False,
     "editor_fold_text": False,
+    "editor_fold_hide": False,
+    "editor_fold_logo": False,
     "editor_fold_captions": False,
     "captions_burn": False,         # captions drawn on the picture, not a track viewers can turn off
     "editor_music_dir": "",         # where music under a clip was last chosen from
     "editor_lut_dir": "",           # where a colour look (.cube) was last chosen from
+    "editor_snap": True,            # the timeline's drags snap to cuts, the playhead, In, Out and markers
+    "editor_split": [],             # the editor's picture and timeline: their heights, as last dragged
+    "editor_keys": 1,               # 1: the editor has Premiere Pro's keys (older settings are brought up to them)
 }
 DEFAULTS.update({a.setting: a.default for a in ACTIONS})
 DEFAULTS.update({"pad_" + a.setting: "" for a in ACTIONS if a.scope == "everywhere"})    # controller buttons
@@ -182,13 +202,30 @@ class Settings(QObject):
         super().__init__()
         self.path = paths.data_dir() / "settings.json"
         self.values = dict(DEFAULTS)
+        stored = {}
         try:
             with open(self.path, encoding="utf-8") as f:
                 stored = json.load(f)
             if isinstance(stored, dict):
                 self.values.update({k: v for k, v in stored.items() if k in DEFAULTS})
+            else:
+                stored = {}
         except (OSError, ValueError):
             pass
+        if stored and "system_muted" not in stored and self.values.get("system_audio") is False:
+            # the Capture page's PC sound switch is a mute button now: switched off there, it's muted (the same silence,
+            # and turning it back on no longer starts capture again). The microphone's stays as it was: muted, it
+            # would be open (Windows shows it's in use), which someone who switched it off didn't ask for.
+            self.values["system_audio"] = True
+            self.values["system_muted"] = True
+        if stored and int(stored.get("editor_keys", 0) or 0) < 1:
+            # the clip editor took Premiere Pro's keys: a key still at its old default gets the new one
+            for key, old in OLD_DEFAULTS:
+                if self.values.get(key) == old:
+                    self.values[key] = DEFAULTS[key]
+            self.values["editor_keys"] = 1
+        if stored and "first_run" not in stored:
+            self.values["first_run"] = False    # settings from an earlier version: Hindsight is known, no welcome
         if isinstance(self.values.get("mic_noise"), bool):          # once on or off; now off, light or strong
             self.values["mic_noise"] = "light" if self.values["mic_noise"] else "off"
         old = [a for a in self.values.get("app_tracks") or [] if isinstance(a, dict) and a.get("exe")]

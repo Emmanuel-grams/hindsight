@@ -11,15 +11,17 @@ from PySide6.QtWidgets import QComboBox, QFileDialog, QFileIconProvider, QHBoxLa
 from . import audio, sources
 from . import eg_theme as theme
 from .capture_page import QUALITY, RESOLUTIONS
+from .i18n import tr
+from .widgets import Combo
 
-FPS = [("", "Frame rate as set"), (0, "Native"), (30, "30 fps"), (60, "60 fps"), (120, "120 fps"), (144, "144 fps"),
-       (165, "165 fps"), (240, "240 fps")]
-QUAL = [("", "Quality as set")] + [(k, f"{t} quality") for k, t in QUALITY]
-SIZES = [("", "Size as set")] + list(RESOLUTIONS)
+FPS = [("", tr("Frame rate as set")), (0, tr("Native")), (30, tr("30 fps")), (60, tr("60 fps")), (120, tr("120 fps")), (144, tr("144 fps")),
+       (165, tr("165 fps")), (240, tr("240 fps"))]
+QUAL = [("", tr("Quality as set"))] + [(k, tr("{quality} quality", quality=t)) for k, t in QUALITY]
+SIZES = [("", tr("Size as set"))] + list(RESOLUTIONS)
 
 
 def _combo(items, width: int, name: str) -> QComboBox:
-    c = QComboBox()
+    c = Combo()
     for k, t in items:
         c.addItem(t, k)
     c.setFixedWidth(width)
@@ -72,14 +74,14 @@ class GameList(QWidget):
         name = theme.label(g.get("name") or g["exe"], "Body")
         name.setToolTip(g["exe"])
         hl.addWidget(name, 1)
-        for key, items, width, what in (("fps", FPS, 150, "Frame rate"), ("quality", QUAL, 170, "Quality"),
-                                        ("resolution", SIZES, 120, "Size")):
-            c = _combo(items, width, f"{what} for {g.get('name') or g['exe']}")
+        for key, items, width, what in (("fps", FPS, 150, tr("Frame rate")), ("quality", QUAL, 170, tr("Quality")),
+                                        ("resolution", SIZES, 120, tr("Size"))):
+            c = _combo(items, width, tr("{what} for {name}", what=what, name=g.get('name') or g['exe']))
             v = g.get(key, "")
             c.setCurrentIndex(max(0, c.findData(v if v not in (None,) else "")))
             c.activated.connect(lambda n, c=c, key=key, i=i: self._set(i, key, c.itemData(n)))
             hl.addWidget(c)
-        rm = theme.icon_button("delete", f"Take {g.get('name') or g['exe']} off the list")
+        rm = theme.icon_button("delete", tr("Take {value} off the list", value=g.get('name') or g['exe']))
         rm.clicked.connect(lambda _=False, i=i: self._remove(i))
         hl.addWidget(rm)
         return row
@@ -112,13 +114,13 @@ class GameList(QWidget):
             a.triggered.connect(lambda _=False, exe=exe, name=name, path=w.exe: self._add(exe, name, path))
         if seen:
             m.addSeparator()
-        a = m.addAction(theme.icon("folder"), "Choose a program file…")
+        a = m.addAction(theme.icon("folder"), tr("Choose a program file…"))
         a.triggered.connect(self._browse)
         m.exec(anchor.mapToGlobal(anchor.rect().bottomLeft()))
 
     def _browse(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Choose the game's program", os.environ.get("ProgramFiles", ""),
-                                              "Programs (*.exe)")
+        path, _ = QFileDialog.getOpenFileName(self, tr("Choose the game's program"), os.environ.get("ProgramFiles", ""),
+                                              tr("Programs (*.exe)"))
         if path:
             exe = os.path.basename(path)
             self._add(exe, audio.app_name(exe, path), path)

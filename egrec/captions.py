@@ -13,14 +13,15 @@ from pathlib import Path
 from PySide6.QtCore import QObject, Signal
 
 from . import paths
+from .i18n import tr
 
 MODEL_NAME = "ggml-base.bin"
 MODEL_URL = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin"
 MODEL_MB = 148
-LANGUAGES = [("auto", "Find the language"), ("en", "English"), ("de", "German"), ("fr", "French"),
-             ("es", "Spanish"), ("it", "Italian"), ("pt", "Portuguese"), ("nl", "Dutch"), ("pl", "Polish"),
-             ("tr", "Turkish"), ("ru", "Russian"), ("uk", "Ukrainian"), ("ja", "Japanese"), ("ko", "Korean"),
-             ("zh", "Chinese")]
+LANGUAGES = [("auto", tr("Find the language")), ("en", tr("English")), ("de", tr("German")), ("fr", tr("French")),
+             ("es", tr("Spanish")), ("it", tr("Italian")), ("pt", tr("Portuguese")), ("nl", tr("Dutch")), ("pl", tr("Polish")),
+             ("tr", tr("Turkish")), ("ru", tr("Russian")), ("uk", tr("Ukrainian")), ("ja", tr("Japanese")), ("ko", tr("Korean")),
+             ("zh", tr("Chinese"))]
 
 
 def tool() -> Path:
@@ -118,7 +119,7 @@ class Maker(QObject):
                         break
                     f.write(chunk)
                     got += len(chunk)
-                    self.progress.emit(min(1.0, got / total), f"Downloading the speech model… {got // 1_000_000} MB")
+                    self.progress.emit(min(1.0, got / total), tr("Downloading the speech model… {value} MB", value=got // 1_000_000))
             if self._cancel:
                 raise OSError("cancelled")
             if tmp.stat().st_size < 100_000_000:
@@ -132,7 +133,7 @@ class Maker(QObject):
             except OSError:
                 pass
             self.busy = False
-            self.done.emit(None, "", "" if self._cancel else f"The speech model couldn't be downloaded ({e}).")
+            self.done.emit(None, "", "" if self._cancel else tr("The speech model couldn't be downloaded ({e}).", e=e))
 
     def start(self, path: str, track: int, start: float, end: float, language: str = "auto"):
         if self.busy:
@@ -150,7 +151,7 @@ class Maker(QObject):
             for p in (wav, srt):
                 if p.exists():
                     p.unlink()
-            self.progress.emit(0.0, "Getting the speech…")
+            self.progress.emit(0.0, tr("Getting the speech…"))
             r = subprocess.run([paths.ffmpeg(), "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
                                 "-ss", f"{start:.3f}", "-to", f"{end:.3f}", "-i", path, "-map", f"0:a:{track}",
                                 "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(wav)],
@@ -169,7 +170,7 @@ class Maker(QObject):
                 line = raw.decode("utf-8", "replace")
                 m = re.search(r"progress\s*=\s*(\d+)%", line)
                 if m:
-                    self.progress.emit(int(m.group(1)) / 100, "Writing down what's said…")
+                    self.progress.emit(int(m.group(1)) / 100, tr("Writing down what's said…"))
                 m = re.search(r"auto-detected language:\s*(\w+)", line)
                 if m:
                     lang = m.group(1)

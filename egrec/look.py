@@ -18,7 +18,7 @@ theme.GLYPHS.update({
     "picture": 0xE8B9, "lightning": 0xE945, "test": 0xE9D9, "webcam": 0xE8B8, "screens": 0xE7F4, "expand": 0xE740,
     "shrink": 0xE73F, "join": 0xE71B, "drive": 0xEDA2, "update": 0xE895, "hdr": 0xE706, "speed": 0xEC4A,
     "vertical": 0xE8EA, "gif": 0xE8B9,
-    "music": 0xE8D6, "captions": 0xED1E, "hide": 0xED1A, "cover": 0xE8B9,
+    "music": 0xE8D6, "captions": 0xED1E, "hide": 0xED1A, "cover": 0xE8B9, "filter": 0xE71C,
 })
 
 EXTRA = """

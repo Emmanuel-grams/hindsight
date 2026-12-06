@@ -6,6 +6,7 @@ import os
 import time
 
 from PySide6.QtCore import QFile, QObject, QTimer
+from .i18n import tr, trn
 
 KINDS = ("clip", "recording")
 FRESH = 120                 # seconds: something saved this recently is never taken
@@ -68,6 +69,14 @@ class Keeper(QObject):
         from .engine import size_text
         kinds = {i.kind for i in moved}
         n = len(moved)
-        what = ("clip" if kinds == {"clip"} else "recording" if kinds == {"recording"} else "clips and recording") + \
-            ("s" if n != 1 else "")
-        self.notify(f"{n} old {what} went to the Recycle Bin ({size_text(freed)}), as set in Settings › Files.", "info")
+        size = size_text(freed)
+        if kinds == {"clip"}:
+            text = trn("{n} old clip went to the Recycle Bin ({size}), as set in Settings › Files.",
+                       "{n} old clips went to the Recycle Bin ({size}), as set in Settings › Files.", n, size=size)
+        elif kinds == {"recording"}:
+            text = trn("{n} old recording went to the Recycle Bin ({size}), as set in Settings › Files.",
+                       "{n} old recordings went to the Recycle Bin ({size}), as set in Settings › Files.", n, size=size)
+        else:
+            text = tr("{n} old clips and recordings went to the Recycle Bin ({size}), as set in Settings › Files.",
+                      n=n, size=size)
+        self.notify(text, "info")

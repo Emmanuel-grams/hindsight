@@ -15,6 +15,7 @@ from PySide6.QtCore import QFileSystemWatcher, QObject, QTimer, Signal, Qt
 from PySide6.QtGui import QIcon, QPixmap, QPainter, QColor
 
 from . import paths
+from .i18n import tr
 
 VIDEO = {".mp4", ".mkv", ".mov", ".webm", ".gif"}
 PICTURE = {".png", ".jpg", ".jpeg"}
@@ -41,6 +42,13 @@ class Item:
     cover: float | None = None  # the moment its card shows, when one was chosen in the editor
     audio: int = 0              # sound streams in the file (tracks names only two or more)
     captions: dict = field(default_factory=dict)     # made in the editor: {"lines": [[start, end, words]], "lang", "track"}
+    game: str = ""              # the game (or program) it was made in: "Counter-Strike 2" ("" not known)
+    game_exe: str = ""          # its program file: "cs2.exe"
+
+    @property
+    def game_key(self) -> str:
+        """Clips of one game go together under this (its program file, else its name)."""
+        return (self.game_exe or self.game).lower()
 
     @property
     def title(self) -> str:
@@ -53,15 +61,15 @@ class Item:
     def when_text(self) -> str:
         d = time.time() - self.created
         if d < 60:
-            return "Just now"
+            return tr("Just now")
         if d < 3600:
-            return f"{int(d // 60)} min ago"
+            return tr("{number} min ago", number=int(d // 60))
         lt, now = time.localtime(self.created), time.localtime()
         if lt.tm_yday == now.tm_yday and lt.tm_year == now.tm_year:
-            return time.strftime("Today %H:%M", lt)
+            return time.strftime(tr("Today %H:%M"), lt)
         if d < 2 * 86400 and (now.tm_yday - lt.tm_yday) % 365 == 1:
-            return time.strftime("Yesterday %H:%M", lt)
-        return time.strftime("%d %b %Y", lt).lstrip("0")
+            return time.strftime(tr("Yesterday %H:%M"), lt)
+        return time.strftime(tr("%d %b %Y"), lt).lstrip("0")
 
     def length_text(self) -> str:
         if self.kind == "screenshot":
@@ -194,6 +202,11 @@ def build_item(path: str, kind: str = "clip", st=None) -> Item:
             c = meta.get("cover")
             item.cover = float(c) if isinstance(c, (int, float)) else None
             item.captions = meta.get("captions") if isinstance(meta.get("captions"), dict) else {}
+            # the game: said by Hindsight since 1.1; before, a clip had the window's title and the program in front
+            item.game_exe = str(meta.get("game_exe") or meta.get("exe") or "")
+            item.game = str(meta.get("game") or (meta.get("title") if item.game_exe else "") or "")
+            if item.game_exe and not item.game:
+                item.game = Path(item.game_exe).stem
         except (OSError, ValueError):
             pass
     info = probe(path) if ext in VIDEO | SOUND else {}
@@ -231,6 +244,7 @@ class Library(QObject):
         # a scan leaves out a video changed in the last moments (it may still be being written); it looks again then
         self._recheck = QTimer(self, singleShot=True, interval=1600, timeout=self.scan)
         self.stars = self._load_stars()
+        self.colls: dict[str, list[str]] = self._load_collections()     # name -> files (normcase), in order
         settings.changed.connect(lambda k: k == "folder" and self.scan())
         QTimer.singleShot(0, self.scan)
 
@@ -252,6 +266,119 @@ class Library(QObject):
         if path in self.items:
             self.items[path].starred = on
         self.changed.emit()
+
+    def save_stars(self):
+        """The stars as they are now (several changed at once: a backup restored), kept and shown."""
+        try:
+            self._stars_path().write_text(json.dumps(sorted(self.stars)), encoding="utf-8")
+        except OSError:
+            pass
+        for p, it in self.items.items():
+            it.starred = os.path.normcase(p) in self.stars
+        self.changed.emit()
+
+    # ---------------------------------------------------------------- collections
+    def _colls_path(self) -> Path:
+        return paths.data_dir() / "collections.json"
+
+    def _load_collections(self) -> dict[str, list[str]]:
+        try:
+            data = json.loads(self._colls_path().read_text(encoding="utf-8"))
+            return {str(c["name"]): [str(x) for x in c.get("files", [])] for c in data.get("collections", [])
+                    if isinstance(c, dict) and str(c.get("name", "")).strip()}
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            return {}
+
+    def _save_collections(self):
+        data = {"collections": [{"name": n, "files": f} for n, f in self.colls.items()]}
+        tmp = self._colls_path().with_suffix(".tmp")
+        try:
+            tmp.write_text(json.dumps(data, indent=1), encoding="utf-8")
+            os.replace(tmp, self._colls_path())
+        except OSError:
+            pass
+        self.changed.emit()
+
+    def collections(self) -> list[str]:
+        return list(self.colls)
+
+    def collection(self, name: str) -> set[str]:
+        """The files in a collection (normcase)."""
+        return set(self.colls.get(name, []))
+
+    def collections_of(self, path: str) -> list[str]:
+        key = os.path.normcase(os.path.normpath(path))
+        return [n for n, f in self.colls.items() if key in f]
+
+    def new_collection(self, name: str, paths_in: list[str] | None = None) -> str:
+        """A collection (its name made unique: "Best of 2"); its name."""
+        base = " ".join(name.split())[:60] or tr("New collection")
+        name, n = base, 2
+        while name.lower() in (x.lower() for x in self.colls):
+            name, n = f"{base} {n}", n + 1
+        self.colls[name] = []
+        self.add_to(name, paths_in or [], save=False)
+        self._save_collections()
+        return name
+
+    def rename_collection(self, old: str, new: str) -> bool:
+        new = " ".join(new.split())[:60]
+        if old not in self.colls or not new or (new.lower() != old.lower() and
+                                                new.lower() in (x.lower() for x in self.colls)):
+            return False
+        self.colls = {(new if k == old else k): v for k, v in self.colls.items()}
+        self._save_collections()
+        return True
+
+    def delete_collection(self, name: str) -> tuple[list[str], int]:
+        """Gone (the clips in it stay where they are); what it held and where it was, for Undo."""
+        at = list(self.colls).index(name) if name in self.colls else -1
+        files = self.colls.pop(name, [])
+        self._save_collections()
+        return files, at
+
+    def restore_collection(self, name: str, files: list[str], at: int = -1) -> str:
+        """A deleted collection back where it was (a name taken since gets a number)."""
+        base, n = name, 2
+        while name.lower() in (x.lower() for x in self.colls):
+            name, n = f"{base} {n}", n + 1
+        order = list(self.colls.items())
+        order.insert(at if 0 <= at <= len(order) else len(order), (name, list(files)))
+        self.colls = dict(order)
+        self._save_collections()
+        return name
+
+    def add_to(self, name: str, paths_in: list[str], save: bool = True) -> int:
+        """How many were put in (those in it already aren't counted)."""
+        if name not in self.colls:
+            return 0
+        have = self.colls[name]
+        n = 0
+        for p in paths_in:
+            key = os.path.normcase(os.path.normpath(p))
+            if key not in have:
+                have.append(key)
+                n += 1
+        if save:
+            self._save_collections()
+        return n
+
+    def remove_from(self, name: str, paths_in: list[str]):
+        keys = {os.path.normcase(os.path.normpath(p)) for p in paths_in}
+        if name in self.colls:
+            self.colls[name] = [k for k in self.colls[name] if k not in keys]
+            self._save_collections()
+
+    def moved(self, old: str, new: str):
+        """A file renamed: it stays in its collections."""
+        a, b = os.path.normcase(os.path.normpath(old)), os.path.normcase(os.path.normpath(new))
+        hit = False
+        for files in self.colls.values():
+            if a in files:
+                files[files.index(a)] = b
+                hit = True
+        if hit:
+            self._save_collections()
 
     def folders(self) -> list[Path]:
         root = self.s.output_folder()

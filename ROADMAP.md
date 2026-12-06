@@ -148,6 +148,38 @@ steps, VFR, HDR, the webcam in a corner, GIF and the sharing sizes, upright 9:16
 - **Slow motion from more frames** `L`. A 120 or 240 fps clip played at 0.25× is smooth already; made-up frames for 60 fps
   clips (`minterpolate`) are very slow on the processor. Later, if at all.
 
+## Planned, not built yet
+
+Chosen on 2026-12-05, for later (the round of polish asked for first is done, 2026-12-06; the user said to keep
+these planned for now):
+
+- **Better screenshots** `S` to `M`. Both kinds: the whole screen as now (`Alt+F12`), and an area drawn on the screen
+  (a key of its own, as Capture › A part of a screen draws one), each copied to the clipboard as well as saved (a
+  setting). A screen in HDR saved as a PNG that looks right (tone-mapped), not washed out.
+- **Hide chosen windows** `M`. Programs or windows chosen in Settings (Discord, a browser, a password manager) are
+  covered in recordings, clips and screenshots wherever they are: blurred or a plain colour over their place, following
+  them as they move, only the part that's visible (another window on top of them isn't covered). Windows' own
+  "leave this window out of captures" can be set only by the program itself, so Hindsight covers their place instead.
+- **Send a clip to your phone** `M`. A QR code beside a clip; the phone, on the same Wi-Fi, opens a small page served by
+  Hindsight and downloads the clip. Only while the code is shown, a link that works once, on the local network only
+  (nothing goes through a cloud). Windows' firewall asks to allow Hindsight on private networks the first time.
+
+Asked about, kept for later:
+
+- **A program's own sounds apart** `M` to `L` (asked 2026-12-05; kept here, not built). Under a program on the Capture
+  page (Discord, say), a row for each sound it plays (the voice chat, a stream someone shares), each with its own mute
+  and volume in recordings. What Windows allows decides how far it can go:
+  - Windows records sound by program (process loopback), not by stream inside a program. A sound played by a process
+    of its own (a helper process) can get a row of its own as programs do now: `M`.
+  - Sounds in one process but in separate audio sessions (the extra sliders in Windows' volume mixer) can only be
+    turned up or down for everything, what you hear included; a recording can't keep them apart.
+  - Discord most likely mixes the call and a Go Live stream into one sound in its voice engine (WebRTC) before Windows
+    gets it, and browsers play every tab from one audio process. Then only taking voices apart from everything else
+    after the fact can help: a speech-separation model on the program's track, in the editor (`L`). It can't tell a
+    streamer's voice from a friend's.
+  - First step: during a call with a stream open, list Discord's processes and audio sessions and which of them make
+    sound (reading only), to know which case it is.
+
 ## Not planned
 
 - **Plugins (VST)**: a third-party plugin runs inside the capture and can crash it; the filters above cover what people

@@ -16,10 +16,11 @@ from PySide6.QtWidgets import QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
 from . import eg_theme as theme
 from . import paths
+from .i18n import tr
 
 WDA_EXCLUDEFROMCAPTURE = 0x11
-TITLES = {"clip": "Clip saved", "recording": "Recording saved", "screenshot": "Screenshot saved",
-          "mic_off": "Microphone off", "mic_on": "Microphone on", "paused": "Recording paused", "resumed": "Recording again"}
+TITLES = {"clip": tr("Clip saved"), "recording": tr("Recording saved"), "screenshot": tr("Screenshot saved"),
+          "mic_off": tr("Microphone off"), "mic_on": tr("Microphone on"), "paused": tr("Recording paused"), "resumed": tr("Recording again")}
 GLYPHS = {"clip": "replay", "recording": "record", "screenshot": "camera", "mic_off": "mic_off", "mic_on": "mic",
           "paused": "pause", "resumed": "record"}
 
@@ -99,7 +100,7 @@ class SavedNote(QWidget):
         p.drawRoundedRect(QRectF(r.left() + 1, r.top() + 14, 3, r.height() - 28), 1.5, 1.5)
 
     def show_saved(self, kind: str, detail: str, screen=None):
-        self.title.setText(TITLES.get(kind, "Saved"))
+        self.title.setText(TITLES.get(kind, tr("Saved")))
         self.text.setText(detail)
         self.icon.setPixmap(theme.icon(GLYPHS.get(kind, "check"), "accent").pixmap(22, 22))
         self.adjustSize()

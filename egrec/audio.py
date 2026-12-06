@@ -11,6 +11,7 @@ from ctypes import POINTER, byref, c_double, c_float, c_int, c_int64, c_void_p, 
 from dataclasses import dataclass
 
 from . import paths
+from .i18n import tr, trn
 
 NEG = -200.0
 FORM_FACTORS = {0: "network", 1: "speakers", 2: "line", 3: "headphones", 4: "microphone", 5: "headset", 6: "handset",
@@ -73,6 +74,17 @@ def dll():
             d.live = True
         except AttributeError:
             d.live = False
+        try:                        # filters on a source (a DLL from before has none)
+            d.egc_fx_new.argtypes = [c_int]
+            d.egc_fx_new.restype = c_void_p
+            d.egc_fx_set.argtypes = [c_void_p, ctypes.c_char_p]
+            d.egc_fx_set.restype = c_int
+            d.egc_fx_run.argtypes = [c_void_p, c_void_p, c_int, c_int, c_int, c_int]
+            d.egc_fx_levels.argtypes = [c_void_p, c_int, POINTER(c_double)]
+            d.egc_fx_free.argtypes = [c_void_p]
+            d.fx = True
+        except AttributeError:
+            d.fx = False
         _dll = d
     return _dll
 
@@ -107,9 +119,17 @@ class Device:
 
     @property
     def format_text(self) -> str:
-        bits = "32-bit float" if self.is_float else f"{self.valid_bits}-bit"
-        ch = {1: "mono", 2: "stereo"}.get(self.channels, f"{self.channels} channels")
-        return f"{self.rate / 1000:g} kHz · {bits} · {ch}"
+        bits = tr("32-bit float") if self.is_float else bits_text(self.valid_bits)
+        return tr("{value:g} kHz · {bits} · {ch}", value=self.rate / 1000, bits=bits, ch=channels_text(self.channels))
+
+
+def channels_text(n: int) -> str:
+    """Mono, stereo or "6 channels", in the user's language."""
+    return tr("mono") if n == 1 else tr("stereo") if n == 2 else trn("{n} channel", "{n} channels", n)
+
+
+def bits_text(n: int) -> str:
+    return tr("{n}-bit", n=n)
 
 
 def devices(output: bool = False) -> list[Device]:
@@ -133,7 +153,7 @@ def devices(output: bool = False) -> list[Device]:
         if len(f) < 15:
             continue
         try:
-            out.append(Device(f[0], f[1] or "Unnamed device", f[2], f[3] == "1", f[4] == "1", int(f[5]), int(f[6]), int(f[7]),
+            out.append(Device(f[0], f[1] or tr("Unnamed device"), f[2], f[3] == "1", f[4] == "1", int(f[5]), int(f[6]), int(f[7]),
                               int(f[8]), int(f[9]), int(f[10]), f[11] == "1", f[12] == "1", FORM_FACTORS.get(int(f[13]), "unknown"),
                               output))
         except ValueError:
@@ -150,7 +170,7 @@ def default_device(output: bool = False) -> Device | None:
 # ---------------------------------------------------------------- capture
 
 SHARED, RAW, EXCLUSIVE = 0, 1, 2
-MODE_NAMES = {SHARED: "Shared", RAW: "Raw (no Windows effects)", EXCLUSIVE: "Exclusive"}
+MODE_NAMES = {SHARED: tr("Shared"), RAW: tr("Raw (no Windows effects)"), EXCLUSIVE: tr("Exclusive")}
 
 
 class CaptureError(Exception):
@@ -181,6 +201,11 @@ class Capture:
                  fmt: tuple[int, int] | None = None, exclude: bool = False):
         """pid: one program's sound (with the programs it started) instead of a device, as float: 48 kHz stereo, or
         fmt (rate, channels). exclude (with fmt): everything the PC plays except that program."""
+        # The handle is used on several threads (a recording's feed reads it, the window asks for levels) and closed on
+        # another (a program quits, a device goes away). Every call on it holds this, so it's never freed while a call
+        # is under way: that read freed memory and crashed Hindsight (an access violation in read, 2026-12-05).
+        self._lock = threading.Lock()
+        self._h = None
         info = (c_int * 8)()
         err = ctypes.create_unicode_buffer(300)
         if pid and fmt:
@@ -210,31 +235,30 @@ class Capture:
 
     @property
     def format_text(self) -> str:
-        bits = "32-bit float" if self.is_float else (f"{self.valid_bits}-bit" if self.valid_bits == self.bits else
-                                                    f"{self.valid_bits}-bit in {self.bits}")
-        ch = {1: "mono", 2: "stereo"}.get(self.channels, f"{self.channels} channels")
-        return f"{self.rate / 1000:g} kHz · {bits} · {ch}"
+        bits = tr("32-bit float") if self.is_float else (bits_text(self.valid_bits) if self.valid_bits == self.bits else
+                                                    tr("{valid_bits}-bit in {bits}", valid_bits=self.valid_bits, bits=self.bits))
+        return tr("{value:g} kHz · {bits} · {ch}", value=self.rate / 1000, bits=bits, ch=channels_text(self.channels))
 
     def read(self) -> tuple[bytes, int]:
         """Everything waiting: (bytes, number of the first frame)."""
-        if not self._h:
-            return b"", 0
         parts, first = [], None
-        while True:
-            n = dll().egc_read(self._h, self._buf, len(self._buf), byref(self._first))
-            if n <= 0:
-                break
-            if first is None:
-                first = self._first.value
-            parts.append(self._buf.raw[:n])
-            if n < len(self._buf):
-                break
+        with self._lock:
+            while self._h:
+                n = dll().egc_read(self._h, self._buf, len(self._buf), byref(self._first))
+                if n <= 0:
+                    break
+                if first is None:
+                    first = self._first.value
+                parts.append(self._buf.raw[:n])
+                if n < len(self._buf):
+                    break
         return b"".join(parts), (first or 0)
 
     def status(self) -> dict:
         s = (c_int64 * 7)()
-        if self._h:
-            dll().egc_status(self._h, s)
+        with self._lock:
+            if self._h:
+                dll().egc_status(self._h, s)
         return {"frames": s[0], "glitches": s[1], "overrun": s[2], "silence": s[3], "lost": bool(s[4]), "packets": s[5],
                 "waiting": s[6]}
 
@@ -242,31 +266,36 @@ class Capture:
         """(frame of the newest packet, when it was recorded, when capture started, when the first packet came) in
         QPC seconds (time.perf_counter())."""
         f, t = c_int64(0), (c_double * 3)()
-        if self._h:
-            dll().egc_clock(self._h, byref(f), t)
+        with self._lock:
+            if self._h:
+                dll().egc_clock(self._h, byref(f), t)
         return f.value, t[0], t[1], t[2]
 
     def meter(self) -> Meter:
         v = (c_double * 40)()
-        if self._h:
-            dll().egc_meter(self._h, v)
+        with self._lock:
+            if self._h:
+                dll().egc_meter(self._h, v)
         return Meter(v[0], v[1], v[2], v[3], (v[6], v[7]), (v[8], v[9]), (v[10], v[11]), (v[12], v[13]), (v[18], v[19]),
                      v[20], v[21], v[22], (int(v[23]), int(v[24])))
 
     def reset_meter(self):
-        if self._h:
-            dll().egc_meter_reset(self._h)
+        with self._lock:
+            if self._h:
+                dll().egc_meter_reset(self._h)
 
     def spectrum(self, cols: int, fmin: float = 20.0, fmax: float = 20000.0, n: int = 8192) -> list[float] | None:
         out = (c_float * cols)()
-        if self._h and dll().egc_spectrum(self._h, n, 0, 0, out, None, cols, fmin, min(fmax, self.rate / 2)):
-            return list(out)
-        return None
+        with self._lock:
+            got = bool(self._h) and dll().egc_spectrum(self._h, n, 0, 0, out, None, cols, fmin, min(fmax, self.rate / 2))
+        return list(out) if got else None
 
     def close(self):
-        if self._h:
-            dll().egc_close(self._h)
-            self._h = None
+        """Waits for a call under way on another thread, then frees the handle (later calls do nothing)."""
+        with self._lock:
+            h, self._h = self._h, None
+            if h:
+                dll().egc_close(h)
 
     def __del__(self):
         try:
@@ -554,27 +583,34 @@ class Monitor:
         if not live_possible():
             raise CaptureError("This sound helper can't play the microphone back.")
         self.rate = rate
+        self._lock = threading.Lock()           # as Capture's: never freed while a call on it is under way
         self._h = dll().egc_out_open(rate)
         if not self._h:
             raise CaptureError("The sound output can't be opened.")
 
     def write(self, data: bytes, cap: "Capture"):
-        if self._h and data:
-            dll().egc_out_write(self._h, bytes(data), len(data) // cap.align, cap.channels, cap.bits,
-                                1 if cap.is_float else 0)
+        if not data:
+            return
+        with self._lock:
+            if self._h:
+                dll().egc_out_write(self._h, bytes(data), len(data) // cap.align, cap.channels, cap.bits,
+                                    1 if cap.is_float else 0)
 
     def volume(self, v: float):
-        if self._h:
-            dll().egc_out_volume(self._h, v)
+        with self._lock:
+            if self._h:
+                dll().egc_out_volume(self._h, v)
 
     def ended(self) -> bool:
         """The output went away (another default, unplugged) or never opened."""
-        return not self._h or dll().egc_out_state(self._h) < 0
+        with self._lock:
+            return not self._h or dll().egc_out_state(self._h) < 0
 
     def close(self):
-        if self._h:
-            dll().egc_out_close(self._h)
-            self._h = None
+        with self._lock:
+            h, self._h = self._h, None
+            if h:
+                dll().egc_out_close(h)
 
 
 def watch_sessions(on: bool) -> bool:
@@ -852,6 +888,63 @@ class ProgramLevels:
             c.close()
 
 
+def filters_possible() -> bool:
+    try:
+        return bool(getattr(dll(), "fx", False))
+    except OSError:
+        return False
+
+
+@dataclass
+class FxLevel:
+    peak: tuple[float, float]
+    rms: tuple[float, float]
+    clipped: bool
+
+
+class Fx:
+    """A source's filters (egrec/filters.py), run in the sound helper on its sound as it's recorded, in place. The chain
+    can be changed while it runs; a filter that stays keeps its state. `late`: how many frames later the sound comes out
+    (noise suppression), to be put back where it belongs."""
+
+    def __init__(self, rate: int):
+        self.rate = int(rate)
+        self.h = dll().egc_fx_new(self.rate)
+        self.spec: str | None = None
+        self.late = 0
+        self._lv = (c_double * 4)()
+        self._lock = threading.Lock()           # levels are asked from another thread than the one that closes it
+
+    def set(self, spec: str):
+        if spec != self.spec and self.h:
+            self.late = int(dll().egc_fx_set(self.h, spec.encode("ascii", "replace")))
+            self.spec = spec
+
+    def run(self, data: bytes, channels: int, bits: int, is_float: bool) -> bytes:
+        if not data or not self.h:
+            return data
+        buf = (ctypes.c_ubyte * len(data)).from_buffer_copy(data)
+        dll().egc_fx_run(self.h, buf, len(data) // (channels * bits // 8), channels, bits, 1 if is_float else 0)
+        return bytes(buf)
+
+    def levels(self, reader: int = 0) -> "FxLevel | None":
+        """How loud it came out of the filters since this reader (0: the Capture page, 1: the Filters window) last
+        asked (dB), or None."""
+        with self._lock:
+            if not self.h:
+                return None
+            dll().egc_fx_levels(self.h, reader, self._lv)
+            v = list(self._lv)
+        db = [20 * math.log10(x) if x > 1e-10 else -200.0 for x in v]
+        return FxLevel((db[0], db[1]), (db[2], db[3]), max(v[0], v[1]) >= 1.0)
+
+    def close(self):
+        with self._lock:
+            h, self.h = self.h, None
+        if h:
+            dll().egc_fx_free(h)
+
+
 def mixing_possible() -> bool:
     try:
         return bool(getattr(dll(), "mixing", False))
@@ -863,6 +956,13 @@ class _Source:
     def __init__(self, cap: Capture, exe: str):
         self.cap, self.exe = cap, exe
         self.pos: int | None = None     # the frame its next sound goes at
+        self.fx: Fx | None = None       # the program's own filters (Capture page › ⋯ › Filters)
+        self.fx_spec = ""
+
+    def close(self):
+        self.cap.close()
+        if self.fx is not None:
+            self.fx.close()
 
 
 class AppMix:
@@ -872,8 +972,8 @@ class AppMix:
     gives them, so a Feed takes it the same way. Windows' own system sounds aren't in it."""
     DELAY = 0.1             # seconds behind the present that sound is given out: a program's later than that is cut
 
-    def __init__(self, rate: int, channels: int, gain_of, device_id: str = ""):
-        """gain_of(program file) -> volume, 1.0 as it is."""
+    def __init__(self, rate: int, channels: int, gain_of, device_id: str = "", fx_of=None):
+        """gain_of(program file) -> volume, 1.0 as it is; fx_of(program file) -> its filters (filters.spec), "" none."""
         if not mixing_possible():
             raise CaptureError("The sound helper is too old to turn programs up or down. Run setup.ps1 again.")
         self.rate, self.channels = int(rate), int(channels)
@@ -882,6 +982,7 @@ class AppMix:
         self.mode, self.pid, self.device_id = SHARED, 0, device_id
         self.align = 4 * self.channels
         self.gain_of = gain_of
+        self.fx_of = fx_of
         self.t0 = now()
         self.base = 0                                   # the frame the window starts at: all before it is given out
         self.win_frames = self.rate * 2
@@ -894,6 +995,7 @@ class AppMix:
         self._peak = [0.0, 0.0]
         self._sq = [0.0, 0.0]
         self._sq_n = 0
+        self._ms = 0.0                                  # the mix's power over the last 0.4 s or so (loudness())
         self._retry: dict[int, float] = {}
         self._stop = threading.Event()
         self._finder = threading.Thread(target=self._find, daemon=True, name="appmix-find")
@@ -908,7 +1010,7 @@ class AppMix:
 
     @property
     def format_text(self) -> str:
-        return f"{self.rate / 1000:g} kHz · 32-bit float · {self.channels} channels"
+        return tr("{value:g} kHz · 32-bit float · {channels} channels", value=self.rate / 1000, channels=self.channels)
 
     def programs(self) -> list[str]:
         with self._src_lock:
@@ -924,7 +1026,7 @@ class AppMix:
                     gone = [pid for pid in self.sources if pid not in want]
                     old = [self.sources.pop(pid) for pid in gone]
                 for src in old:
-                    src.cap.close()
+                    src.close()
                 for pid, exe in want.items():
                     if self._stop.is_set():
                         break
@@ -964,13 +1066,17 @@ class AppMix:
                 pf, pt, started, _ = src.cap.clock()
                 if pt <= 0:
                     pf, pt = 0, started
-                ideal = round((pt + (first - pf) / self.rate - self.t0) * self.rate)
+                fx = self._filters(src)
+                # (noise suppression gives its sound out a little late: it goes back where it was heard)
+                ideal = round((pt + (first - pf) / self.rate - self.t0) * self.rate) - (fx.late if fx else 0)
                 if src.pos is None or abs(ideal - src.pos) > tol:
                     src.pos = ideal                     # its first sound, or it slipped: back where its clock says
                 start = src.pos
                 src.pos += n
                 a, b = max(start, self.base), min(start + n, self.base + self.win_frames)
                 g = float(self.gain_of(src.exe))
+                if fx is not None:
+                    data = fx.run(data, self.channels, 32, True)       # (before its volume, as on a mixer)
                 if b <= a or g <= 0:
                     continue
                 at = ctypes.cast(ctypes.c_char_p(data), c_void_p).value + (a - start) * self.align
@@ -984,6 +1090,8 @@ class AppMix:
             self._peak = [max(self._peak[c], self._lv[c]) for c in range(2)]
             self._sq = [self._sq[c] + self._lv[2 + c] * n for c in range(2)]
             self._sq_n += n
+            k = min(1.0, n / (0.4 * self.rate))
+            self._ms += ((self._lv[2] + self._lv[3]) / 2 - self._ms) * k
             ctypes.memmove(addr, addr + n * self.align, size - n * self.align)
             ctypes.memset(addr + size - n * self.align, 0, n * self.align)
             with self._out_lock:
@@ -991,6 +1099,23 @@ class AppMix:
             self.base += n
             if target > self.base:
                 self.base = target                      # it fell more than the window behind: a gap (silence)
+
+    def _filters(self, src: _Source) -> Fx | None:
+        spec = self.fx_of(src.exe) if self.fx_of else ""
+        if spec != src.fx_spec:
+            src.fx_spec = spec
+            if spec and src.fx is None and filters_possible():
+                src.fx = Fx(self.rate)
+            if src.fx is not None:
+                src.fx.set(spec)
+        return src.fx if src.fx is not None and src.fx_spec else None
+
+    def fx_levels(self, exe: str, reader: int = 0):
+        """How loud a program comes out of its filters (audio.FxLevel), or None (no filters, or not playing)."""
+        e = exe.lower()
+        with self._src_lock:
+            fxs = [s.fx for s in self.sources.values() if s.exe.lower() == e and s.fx is not None and s.fx_spec]
+        return fxs[0].levels(reader) if fxs else None
 
     def read(self) -> tuple[bytes, int]:
         """What's been given out since the last read, as one block in a row: (bytes, number of its first frame)."""
@@ -1023,6 +1148,10 @@ class AppMix:
     def reset_meter(self):
         self._peak, self._sq, self._sq_n = [0.0, 0.0], [0.0, 0.0], 0
 
+    def loudness(self) -> float:
+        """How loud the mix is now (dB, over about 0.4 s), read without resetting meter()'s."""
+        return 10 * math.log10(self._ms) if self._ms > 1e-20 else NEG
+
     def spectrum(self, cols: int, fmin: float = 20.0, fmax: float = 20000.0, n: int = 8192):
         return None
 
@@ -1035,7 +1164,7 @@ class AppMix:
             srcs = list(self.sources.values())
             self.sources.clear()
         for src in srcs:
-            src.cap.close()
+            src.close()
 
     def __del__(self):
         try:
