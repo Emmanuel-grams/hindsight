@@ -7,7 +7,12 @@ round corners. (The approach is Lyrelight's titlebar.py, cut down to a window th
 - WM_NCCALCSIZE: all of the window is the app's to draw;
 - WM_NCHITTEST: the edges resize, the empty top band and the rail's empty space move the window, the maximize button is
   Windows' own kind of button (Snap Layouts appear only for that);
-- WM_WINDOWPOSCHANGING: maximized, it covers exactly the monitor's work area.
+- maximized: Windows puts the window where it puts framed ones, 8 px past every side of the screen (the bottom under
+  the taskbar), whatever it's told (WM_GETMINMAXINFO and WM_WINDOWPOSCHANGING were tried: it moves it back). So
+  WM_NCCALCSIZE keeps what's drawn inside the work area, and Qt is told the size that's drawn when it took the window's
+  instead (after the editor's full screen): nothing is cut off at the edges.
+- Qt makes the window again for the editor's first video: maximized then, it would lose its normal size and place, and
+  come back from maximized as big as the screen; they're kept and given back.
 """
 from __future__ import annotations
 
@@ -27,7 +32,8 @@ WIDTH, HEIGHT = 46, 32                   # each window button, as Windows 11 has
 BAND = 32                                # the top band that moves the window
 SIDE, TOP, CORNER = 5, 4, 14             # resizing: the edges inside the window, and how far a corner reaches
 
-WM_WINDOWPOSCHANGING, WM_NCCALCSIZE, WM_NCHITTEST = 0x0046, 0x0083, 0x0084
+WM_SIZE, WM_NCCALCSIZE, WM_NCHITTEST = 0x0005, 0x0083, 0x0084
+SIZE_MAXIMIZED = 2
 WM_NCMOUSEMOVE, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCLBUTTONDBLCLK = 0x00A0, 0x00A1, 0x00A2, 0x00A3
 WM_NCRBUTTONUP, WM_NCMOUSELEAVE, WM_SYSCOMMAND = 0x00A5, 0x02A2, 0x0112
 HTCLIENT, HTCAPTION, HTMAXBUTTON = 1, 2, 9
@@ -44,9 +50,13 @@ class MARGINS(ctypes.Structure):
     _fields_ = [("left", ctypes.c_int), ("right", ctypes.c_int), ("top", ctypes.c_int), ("bottom", ctypes.c_int)]
 
 
-class WINDOWPOS(ctypes.Structure):
-    _fields_ = [("hwnd", wintypes.HWND), ("after", wintypes.HWND), ("x", ctypes.c_int), ("y", ctypes.c_int),
-                ("cx", ctypes.c_int), ("cy", ctypes.c_int), ("flags", wintypes.UINT)]
+class NCCALCSIZE_PARAMS(ctypes.Structure):
+    _fields_ = [("rects", wintypes.RECT * 3), ("pos", ctypes.c_void_p)]
+
+
+class WINDOWPLACEMENT(ctypes.Structure):
+    _fields_ = [("length", wintypes.UINT), ("flags", wintypes.UINT), ("show", wintypes.UINT),
+                ("min_position", wintypes.POINT), ("max_position", wintypes.POINT), ("normal", wintypes.RECT)]
 
 
 class MONITORINFO(ctypes.Structure):
@@ -70,8 +80,15 @@ if sys.platform == "win32":
     _u.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
     _u.MonitorFromRect.argtypes = [ctypes.POINTER(wintypes.RECT), wintypes.DWORD]
     _u.MonitorFromRect.restype = wintypes.HANDLE
+    _u.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+    _u.MonitorFromWindow.restype = wintypes.HANDLE
     _u.GetMonitorInfoW.argtypes = [wintypes.HANDLE, ctypes.POINTER(MONITORINFO)]
     _u.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    _u.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    _u.SendMessageW.restype = LONG_PTR
+    _u.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    _u.GetWindowPlacement.argtypes = [wintypes.HWND, ctypes.POINTER(WINDOWPLACEMENT)]
+    _u.SetWindowPlacement.argtypes = [wintypes.HWND, ctypes.POINTER(WINDOWPLACEMENT)]
     _u.TrackMouseEvent.argtypes = [ctypes.POINTER(TRACKMOUSEEVENT)]
     _u.GetSystemMenu.argtypes = [wintypes.HWND, wintypes.BOOL]
     _u.GetSystemMenu.restype = wintypes.HANDLE
@@ -164,6 +181,7 @@ class Chrome(QObject):
         self.on = sys.platform == "win32"
         self.framed = False
         self._hwnd = 0
+        self._normal = None                 # its size and place when last neither maximized nor full screen
         self.buttons = CaptionButtons(window)
         self.buttons.min.clicked.connect(window.showMinimized)
         self.buttons.max.clicked.connect(self.toggle_max)
@@ -188,7 +206,9 @@ class Chrome(QObject):
         _dwm.DwmExtendFrameIntoClientArea(hwnd, ctypes.byref(m))
         self.colours()
         _u.SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FLAGS)
+        self._keep_normal()
         self.place()
+        self._settle()
 
     def colours(self):
         if not self._hwnd:
@@ -217,6 +237,10 @@ class Chrome(QObject):
         if o is self.w:
             if t in (QEvent.Type.Resize, QEvent.Type.WindowStateChange):
                 self.place()
+            if t in (QEvent.Type.Resize, QEvent.Type.Move) and self.framed and not self._zoomed()                     and not self.w.isFullScreen() and not self.w.isMinimized():
+                self._normal = self.w.geometry()
+            if t == QEvent.Type.WindowStateChange:
+                QTimer.singleShot(0, self._settle)
             elif t == QEvent.Type.ActivationChange:
                 for b in (self.buttons.min, self.buttons.max, self.buttons.close):
                     b.update()
@@ -253,10 +277,9 @@ class Chrome(QObject):
         if k == WM_NCHITTEST:
             return self._hit(m.lParam)
         if k == WM_NCCALCSIZE:
+            if m.wParam:
+                self._inside_work_area(m.lParam)
             return 0
-        if k == WM_WINDOWPOSCHANGING:
-            self._maximized_fits(m.lParam)
-            return None
         mx = self.buttons.max
         if k in (WM_NCLBUTTONDOWN, WM_NCLBUTTONDBLCLK) and m.wParam == HTMAXBUTTON:
             mx.set_pointer(True, True)
@@ -300,18 +323,57 @@ class Chrome(QObject):
         mx.set_pointer(False, False)
         return HTCAPTION if self.drag_at(p) else HTCLIENT
 
-    def _maximized_fits(self, lparam: int):
-        if not _u.IsZoomed(self._hwnd):
-            return
-        wp = WINDOWPOS.from_address(lparam)
-        now = wintypes.RECT()
-        _u.GetWindowRect(self._hwnd, ctypes.byref(now))
-        x, y = (now.left, now.top) if wp.flags & 0x2 else (wp.x, wp.y)
-        cx, cy = (now.right - now.left, now.bottom - now.top) if wp.flags & 0x1 else (wp.cx, wp.cy)
+    def _zoomed(self) -> bool:
+        return bool(self._hwnd) and bool(_u.IsZoomed(self._hwnd))
+
+    def _work_area(self, rect):
+        """The work area (the screen less the taskbar) of the monitor rect is most on."""
         info = MONITORINFO(size=ctypes.sizeof(MONITORINFO))
-        rect = wintypes.RECT(x, y, x + cx, y + cy)
-        _u.GetMonitorInfoW(_u.MonitorFromRect(ctypes.byref(rect), 2), ctypes.byref(info))
-        a = info.work
-        if (x, y, cx, cy) != (a.left, a.top, a.right - a.left, a.bottom - a.top):
-            wp.x, wp.y, wp.cx, wp.cy = a.left, a.top, a.right - a.left, a.bottom - a.top
-            wp.flags = wp.flags & ~0x3 & 0xFFFFFFFF
+        mon = _u.MonitorFromRect(ctypes.byref(rect), 2)
+        if not mon or not _u.GetMonitorInfoW(mon, ctypes.byref(info)):
+            return None
+        return info.work
+
+    def _inside_work_area(self, lparam: int):
+        """Maximized: the part that's drawn is never bigger than the work area, wherever Windows puts the window."""
+        if not self._zoomed() or self.w.isFullScreen():
+            return
+        r = NCCALCSIZE_PARAMS.from_address(lparam).rects[0]
+        work = self._work_area(wintypes.RECT(r.left, r.top, r.right, r.bottom))
+        if work is None:
+            return
+        left, top = max(r.left, work.left), max(r.top, work.top)
+        right, bottom = min(r.right, work.right), min(r.bottom, work.bottom)
+        if right > left and bottom > top:
+            r.left, r.top, r.right, r.bottom = left, top, right, bottom
+
+    def _settle(self):
+        """Maximized: Qt lays the window out at the size that's drawn. After some changes (the editor's full screen
+        ending) Qt takes the size from where Windows put the window, 16 px more each way, and the right and bottom
+        edges would be cut off; told the size again (as Windows tells it, WM_SIZE), it takes the right one."""
+        if not self.framed or not isValid(self.w) or not self._zoomed() or self.w.isFullScreen():
+            return
+        c = wintypes.RECT()
+        _u.GetClientRect(self._hwnd, ctypes.byref(c))
+        r = self.w.devicePixelRatioF()
+        if abs(round(self.w.width() * r) - c.right) > 1 or abs(round(self.w.height() * r) - c.bottom) > 1:
+            _u.SendMessageW(self._hwnd, WM_SIZE, SIZE_MAXIMIZED, (c.bottom & 0xFFFF) << 16 | (c.right & 0xFFFF))
+
+    def _keep_normal(self):
+        """Made again while maximized (the editor's first video), the window would come back from maximized as big as
+        the screen, its normal size and place lost: they're given back to Windows."""
+        if not self._zoomed() or self._normal is None or not self._normal.isValid():
+            return
+        wp = WINDOWPLACEMENT(length=ctypes.sizeof(WINDOWPLACEMENT))
+        if not _u.GetWindowPlacement(self._hwnd, ctypes.byref(wp)):
+            return
+        g, r = self._normal, self.w.devicePixelRatioF()
+        x, y, w, h = round(g.x() * r), round(g.y() * r), round(g.width() * r), round(g.height() * r)
+        info = MONITORINFO(size=ctypes.sizeof(MONITORINFO))
+        dx = dy = 0
+        if _u.GetMonitorInfoW(_u.MonitorFromRect(ctypes.byref(wintypes.RECT(x, y, x + w, y + h)), 2), ctypes.byref(info)):
+            dx, dy = info.work.left - info.monitor.left, info.work.top - info.monitor.top   # from the work area's corner
+        normal = (x - dx, y - dy, x - dx + w, y - dy + h)
+        if (wp.normal.left, wp.normal.top, wp.normal.right, wp.normal.bottom) != normal:
+            wp.normal = wintypes.RECT(*normal)
+            _u.SetWindowPlacement(self._hwnd, ctypes.byref(wp))

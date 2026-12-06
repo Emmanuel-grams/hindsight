@@ -16,7 +16,8 @@ from PySide6.QtWidgets import (QApplication, QFrame, QGridLayout, QHBoxLayout, Q
 from . import audio, look
 from .chrome import BAND
 from . import eg_theme as theme
-from .widgets import Badge, Combo, LevelMeter, RoundAction, Segmented, accent_button, button, card
+from .widgets import (PAGE_MOST, Badge, Combo, LevelMeter, PageWidth, RoundAction, Segmented, accent_button, button,
+                      card)
 from .i18n import tr, trn
 
 MODES = [
@@ -426,6 +427,7 @@ class MicPage(QWidget):
         root = QVBoxLayout(body)
         root.setContentsMargins(28, 40 - BAND, 28, 24)
         root.setSpacing(16)
+        self._width = PageWidth(scroll, root, PAGE_MOST, (28, 28))      # as wide as the Capture page at most
         head = QHBoxLayout()
         titles = QVBoxLayout()
         titles.setSpacing(2)

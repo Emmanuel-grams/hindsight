@@ -1,11 +1,12 @@
 """Hindsight's own controls, painted from the EG tokens (eg_theme.tokens()) so every theme and state looks finished."""
 from __future__ import annotations
 
-from PySide6.QtCore import (QEasingCurve, QEvent, QPointF, QRectF, QSize, Qt, QTimer, QVariantAnimation, Signal,
-                            QPropertyAnimation)
+from PySide6.QtCore import (QEasingCurve, QEvent, QObject, QPointF, QRectF, QSize, Qt, QTimer, QVariantAnimation,
+                            Signal, QPropertyAnimation)
 from PySide6.QtGui import QColor, QFontMetrics, QPainter, QPen
-from PySide6.QtWidgets import (QAbstractButton, QComboBox, QDialog, QFrame, QHBoxLayout, QLabel, QLayout, QLineEdit,
-                               QPushButton, QSpinBox, QStyle, QStyleOptionComboBox, QStylePainter, QVBoxLayout, QWidget,
+from PySide6.QtWidgets import (QAbstractButton, QCheckBox, QComboBox, QDialog, QFrame, QHBoxLayout, QLabel, QLayout,
+                               QLineEdit, QPushButton, QSizePolicy, QSpinBox, QStyle, QStyleOptionButton,
+                               QStyleOptionComboBox, QStyleOptionFocusRect, QStylePainter, QVBoxLayout, QWidget,
                                QGraphicsOpacityEffect)
 
 from . import eg_theme as theme
@@ -51,6 +52,120 @@ class Anim:
         self._a.setStartValue(self.value)
         self._a.setEndValue(float(target))
         self._a.start()
+
+
+PAGE_MOST = 1896         # a page's widest content (the Capture page's cards at their widest, and its side column)
+
+
+class PageWidth(QObject):
+    """Keeps a scrolling page's content at most `most` wide on a big screen, centred (or against its left side), by
+    its layout's side margins, so rows don't stretch until a switch is far from its words and lines are too long to
+    read. margins: the layout's own left and right margins, kept as they are up to that width."""
+
+    def __init__(self, scroll, layout, most: int, margins: tuple[int, int], centred: bool = True):
+        super().__init__(scroll)
+        self.scroll, self.lay, self.most, self.centred = scroll, layout, most, centred
+        self.side = margins
+        scroll.viewport().installEventFilter(self)
+
+    def eventFilter(self, obj, e):
+        if e.type() == QEvent.Type.Resize:
+            self.fit()
+        return False
+
+    def fit(self):
+        left, right = self.side
+        extra = max(0, self.scroll.viewport().width() - left - right - self.most)
+        a, b = (extra // 2, extra - extra // 2) if self.centred else (0, extra)
+        m = self.lay.contentsMargins()
+        want = (left + a, m.top(), right + b, m.bottom())
+        if (m.left(), m.top(), m.right(), m.bottom()) != want:
+            self.lay.setContentsMargins(*want)
+
+
+class DropWhenNarrow(QObject):
+    """Hides a row's less needed parts, a group at a time in the order given, while the row is narrower than it asks to
+    be, and shows them again when there's room (the clip editor's play bar in a small window: its time was cut and the
+    volume lay over it). Only what it hid itself is shown again."""
+
+    def __init__(self, row: QWidget, groups: list[tuple[QWidget, ...]]):
+        super().__init__(row)
+        self.row, self.groups = row, groups
+        self._dropped: set = set()
+        row.installEventFilter(self)
+
+    def eventFilter(self, obj, e):
+        if e.type() in (QEvent.Type.Resize, QEvent.Type.LayoutRequest):
+            self.fit()
+        return False
+
+    def fit(self):
+        lay = self.row.layout()
+        gap = max(0, lay.spacing())
+
+        def width(group):
+            return sum(max(w.minimumSizeHint().width(), w.minimumWidth()) + gap for w in group)
+
+        lay.invalidate()
+        need = lay.minimumSize().width() + sum(width(g) for g in self.groups if g[0] in self._dropped)
+        drop: set = set()
+        for g in self.groups:
+            if need <= self.row.width():
+                break
+            drop.update(g)
+            need -= width(g)
+        for g in self.groups:
+            for w in g:
+                if (w in drop) != (w in self._dropped):
+                    w.setVisible(w not in drop)
+        self._dropped = drop
+
+
+class WordsWhenRoom(QObject):
+    """Buttons that show only their icon, their words moved to the tool tip, while their row is narrower than it asks
+    to be (the timeline's Add music and Reset sound in a small window, in the longer languages), and their words again
+    when there's room. Each button's width with its words is remembered, so the row doesn't flip back and forth."""
+
+    def __init__(self, row: QWidget, buttons: tuple):
+        super().__init__(row)
+        self.row, self.buttons = row, buttons
+        self._words = {b: b.text() for b in buttons}
+        self._tips = {b: b.toolTip() for b in buttons}
+        self._full: dict = {}           # a button's width with its words
+        self._short = False
+        row.installEventFilter(self)
+
+    def eventFilter(self, obj, e):
+        if e.type() in (QEvent.Type.Resize, QEvent.Type.LayoutRequest):
+            self.fit()
+        return False
+
+    def fit(self):
+        lay = self.row.layout()
+        lay.invalidate()
+        shown = [b for b in self.buttons if b.isVisibleTo(self.row)]
+        if not self._short:
+            for b in shown:
+                self._full[b] = b.minimumSizeHint().width()
+            if lay.minimumSize().width() > self.row.width():
+                self._set(True)
+            return
+        more = 0
+        for b in shown:
+            full = self._full.get(b) or b.minimumSizeHint().width() + b.fontMetrics().horizontalAdvance(self._words[b]) + 8
+            more += max(0, full - b.minimumSizeHint().width())
+        if lay.minimumSize().width() + more <= self.row.width():
+            self._set(False)
+
+    def _set(self, short: bool):
+        self._short = short
+        for b in self.buttons:
+            words = self._words[b]
+            b.setText("" if short else words)
+            b.setIconSize(QSize(15, 15) if short else QSize(19, 15))
+            tip = self._tips[b]
+            b.setToolTip(f"{words}\n{tip}" if short and tip else words if short else tip)
+            b.setAccessibleName(words)
 
 
 def hline() -> QFrame:
@@ -222,6 +337,98 @@ class ToolStrip(QWidget):
 
 
 # ---------------------------------------------------------------- toggle switch
+
+class WrapCheck(QCheckBox):
+    """A check box whose words go on to more lines where they don't fit. A QCheckBox keeps them on one line and asks for
+    all of their width, so in a narrow panel (the clip editor's) one long one made the whole panel wider than it's
+    shown, and every row lost its right end. The box sits by the first line; a click anywhere on the words ticks it."""
+
+    def __init__(self, text: str = "", parent=None):
+        super().__init__(parent)
+        self._words = QLabel(text, self)
+        self._words.setWordWrap(True)
+        self._words.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        policy = QSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+        policy.setHeightForWidth(True)
+        self.setSizePolicy(policy)
+        self.setAccessibleName(text)
+
+    def text(self) -> str:
+        return self._words.text()
+
+    def setText(self, text: str):
+        self._words.setText(text)
+        self.setAccessibleName(text)
+        self.updateGeometry()
+        self._place()
+
+    def _box(self):
+        """The box's rectangle, and where the words start."""
+        opt = QStyleOptionButton()
+        self.initStyleOption(opt)
+        r = self.style().subElementRect(QStyle.SubElement.SE_CheckBoxIndicator, opt, self)
+        return r, r.width() + self.style().pixelMetric(QStyle.PixelMetric.PM_CheckBoxLabelSpacing, opt, self)
+
+    def _line(self) -> int:
+        return self._words.fontMetrics().height()
+
+    def sizeHint(self):
+        r, indent = self._box()
+        s = self._words.sizeHint()
+        return QSize(indent + s.width(), max(r.height(), s.height()))
+
+    def minimumSizeHint(self):
+        r, indent = self._box()
+        return QSize(indent + self._words.minimumSizeHint().width(), max(r.height(), self._line()))
+
+    def hasHeightForWidth(self) -> bool:
+        return True
+
+    def heightForWidth(self, w: int) -> int:
+        r, indent = self._box()
+        top = max(0, (r.height() - self._line()) // 2)
+        return max(r.height(), top + self._words.heightForWidth(max(1, w - indent)))
+
+    def _place(self):
+        r, indent = self._box()
+        top = max(0, (r.height() - self._line()) // 2)
+        w = max(1, self.width() - indent)
+        self._words.setGeometry(indent, top, w, self._words.heightForWidth(w))
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._place()
+
+    def changeEvent(self, e):
+        super().changeEvent(e)
+        if e.type() == QEvent.Type.EnabledChange:          # words as faint as other things that can't be used
+            self._words.setProperty("role", None if self.isEnabled() else "hint")
+            self._words.style().unpolish(self._words)
+            self._words.style().polish(self._words)
+        elif e.type() in (QEvent.Type.FontChange, QEvent.Type.StyleChange):
+            self._words.setFont(self.font())
+            self.updateGeometry()
+            self._place()
+
+    def hitButton(self, pos) -> bool:
+        return self.rect().contains(pos)
+
+    def paintEvent(self, e):
+        p = QStylePainter(self)
+        opt = QStyleOptionButton()
+        self.initStyleOption(opt)
+        r, _ = self._box()
+        r.moveTop(max(0, (self._line() - r.height()) // 2))         # beside the first line
+        opt.rect = r
+        if self.hasFocus():                                          # a keyboard's focus: the accent edge, as fields have
+            opt.state |= QStyle.StateFlag.State_MouseOver
+        p.drawPrimitive(QStyle.PrimitiveElement.PE_IndicatorCheckBox, opt)
+        if self.hasFocus() and opt.state & QStyle.StateFlag.State_HasFocus:
+            f = QStyleOptionFocusRect()
+            f.initFrom(self)
+            f.rect = self._words.geometry().adjusted(-2, -1, 2, 1)
+            p.drawPrimitive(QStyle.PrimitiveElement.PE_FrameFocusRect, f)
+
 
 class ToggleSwitch(QAbstractButton):
     """38 × 22: a pill track, border-coloured when off and accent when on, a white knob that slides."""

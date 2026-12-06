@@ -22,7 +22,7 @@ from . import eg_theme as theme
 from .camplace import CamPlace
 from .capture_page import LAYOUTS, QUALITY, REPLAY_LENGTHS, RESOLUTIONS, fps_items
 from .chrome import BAND
-from .widgets import Combo, DurationSpin, KeyField, PadField, Segmented, ToggleSwitch, button, hline
+from .widgets import Combo, DurationSpin, KeyField, PadField, PageWidth, Segmented, ToggleSwitch, button, hline
 from . import i18n
 from .i18n import tr, trn
 
@@ -500,6 +500,9 @@ class SettingsPage(QWidget):
         self.scroll.setWidget(body)
         self.col = QVBoxLayout(body)
         self.col.setContentsMargins(16, 86 - BAND, 32, 32)
+        # the rows at most 1100 px wide, beside the sections (as Windows' own Settings): on a full screen a row's
+        # words were 1400 px long, and its switch that far from them
+        self._width = PageWidth(self.scroll, self.col, 1100, (16, 32), centred=False)
         self.col.setSpacing(8)
         self.heads: dict[str, QWidget] = {}
         self.ctl: dict[str, QWidget] = {}

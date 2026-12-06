@@ -13,7 +13,7 @@ from dataclasses import replace as _replace
 
 from PySide6.QtCore import QEvent, QFileInfo, QMimeData, QRectF, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QDrag, QFontMetrics, QPainter, QPainterPath, QPen, QPixmap
-from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog,
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDialog,
                                QFileIconProvider, QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget,
                                QListWidgetItem, QMenu, QProgressBar, QScrollArea, QSplitter,
                                QSizePolicy, QSlider, QSpinBox, QStackedWidget, QStyle, QStyledItemDelegate, QToolButton, QVBoxLayout,
@@ -30,7 +30,8 @@ from .hotkeys import Bindings
 from .follow import where_at as follow_where
 from .shelf import NameDialog, Shelf, ShelfPanel
 from .engine import size_text
-from .widgets import Combo, EmptyState, LevelMeter, Segmented, accent_button, button, hline
+from .widgets import (Combo, DropWhenNarrow, EmptyState, LevelMeter, Segmented, WordsWhenRoom, WrapCheck, accent_button,
+                      button, hline)
 from .i18n import tr, trn
 
 MIXED, SYSTEM, MIC = "PC sound and microphone", "PC sound", "Microphone"     # the track names a recording gets
@@ -1038,6 +1039,7 @@ class Editor(QWidget, EditorExtras):
         self.time.entered.connect(self._typed_time)
         self.speed_badge = theme.label("", "Caption", "accent")
         self.speed_badge.setFixedWidth(34)
+        self.speed_badge.hide()                 # only while playing faster or backwards: room for the rest
         trl.addWidget(self.time)
         trl.addWidget(self.speed_badge)
         trl.addStretch(1)
@@ -1090,6 +1092,8 @@ class Editor(QWidget, EditorExtras):
         trl.addWidget(self.full_btn)
         left.addWidget(trow)
         self.transport = trow
+        # a small window: the volume (not saved) goes first, then This frame and Extract (in the timeline's menu too)
+        self._transport_fit = DropWhenNarrow(trow, [(vol_icon, self.volume), (self.frame_btn,), (self.extract_btn,)])
         self.split.addWidget(monitor)
 
         # the timeline: its tool bar, then the tools, ruler and lanes
@@ -1139,7 +1143,8 @@ class Editor(QWidget, EditorExtras):
         bl.addSpacing(10)
         bl.addWidget(self.mixer.music_btn)
         bl.addWidget(self.mixer.reset_btn)
-        self.timeline = tl.TimelinePanel(self.tv, settings, self.mixer, bar)
+        self._bar_fit = WordsWhenRoom(bar, (self.mixer.music_btn, self.mixer.reset_btn))
+        self.timeline =tl.TimelinePanel(self.tv, settings, self.mixer, bar)
         self.timeline.setMinimumHeight(tl.RULER_H + tl.VIDEO_H + tl.ZOOM_H + 38 + 20)
         self.split.addWidget(self.timeline)
         self.split.setStretchFactor(0, 3)
@@ -1170,6 +1175,9 @@ class Editor(QWidget, EditorExtras):
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         inner = QWidget()
         inner.setObjectName("inspectorBody")
+        # never wider than the panel: something too wide for it (a long word in another language) is then cut alone,
+        # instead of the whole panel growing past its right edge, out of reach, as it did
+        inner.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         il = QVBoxLayout(inner)
         il.setContentsMargins(16, 14, 16, 10)
         il.setSpacing(10)
@@ -1280,16 +1288,18 @@ class Editor(QWidget, EditorExtras):
             self.picture_rows.append(box)
         self.fill_row, self.part_row = self.picture_rows[1], self.picture_rows[2]
         # the upright crop can follow the action instead of staying put
-        self.follow_box = QCheckBox(tr("Follow the action"))
+        self.follow_box = WrapCheck(tr("Follow the action"))
         self.follow_box.setToolTip(tr("The upright crop moves across to where things happen, gliding, not jumping"))
         self.follow_box.toggled.connect(self._follow_toggled)
-        self.follow_text = theme.label("", "Caption", "dim")
+        self.follow_text = theme.label("", "Caption", "dim")         # under it: the panel is narrow
+        self.follow_text.setWordWrap(True)
+        self.follow_text.hide()
         fb = QWidget()
-        fl = QHBoxLayout(fb)
+        fl = QVBoxLayout(fb)
         fl.setContentsMargins(LABEL_W + 8, 0, 0, 0)
-        fl.setSpacing(8)
+        fl.setSpacing(2)
         fl.addWidget(self.follow_box)
-        fl.addWidget(self.follow_text, 1)
+        fl.addWidget(self.follow_text)
         self.follow_row = fb
         il.insertWidget(il.indexOf(self.part_row) + 1, fb)
         self.follow_rec: list = []              # where the crop goes, in the recording's time (follow.crop_path)
@@ -1563,7 +1573,7 @@ class Editor(QWidget, EditorExtras):
         self.follow_box.setChecked(False)
         self.follow_box.blockSignals(False)
         self._follow_for, self.follow_rec = "", []
-        self.follow_text.setText("")
+        self._follow_say("")
         self._picture_state()
         self._timeline_ui()
         if moving:
@@ -1932,6 +1942,7 @@ class Editor(QWidget, EditorExtras):
         s = self._shuttle
         self.speed_badge.setText("" if s in (0, 1) else f"{s}×".replace("-", "\u2212"))
         self.speed_badge.setToolTip("" if s in (0, 1) else tr("Playing backwards") if s < 0 else tr("Playing faster"))
+        self.speed_badge.setVisible(s not in (0, 1))
 
     def _seek(self, t: float):
         if self.view is None or self.item is None:
@@ -2000,6 +2011,11 @@ class Editor(QWidget, EditorExtras):
         self._picture_state()
         self._preview_picture()
         self._update_hint()
+
+    def _follow_say(self, text: str):
+        """The line under Follow the action: what it's doing, or why it can't (none at all most of the time)."""
+        self.follow_text.setText(text)
+        self.follow_text.setVisible(bool(text))
 
     def _pick(self, key: str):
         self.preset = key
@@ -2128,7 +2144,7 @@ class Editor(QWidget, EditorExtras):
         from . import follow
         path, dur, W, H = it.path, float(it.duration or 0.0), it.width, it.height
         self._follow_for, self.follow_rec = path, []
-        self.follow_text.setText(tr("Finding the action…"))
+        self._follow_say(tr("Finding the action…"))
 
         def work():
             pts = follow.crop_path(follow.centres(path, 0.0, dur, cancel=lambda: self._follow_for != path), W, H)
@@ -2138,7 +2154,7 @@ class Editor(QWidget, EditorExtras):
                     return
                 self.follow_rec = pts
                 if not pts:
-                    self.follow_text.setText(tr("The action couldn't be found in this clip."))
+                    self._follow_say(tr("The action couldn't be found in this clip."))
                     self._follow_for = ""
                     return
                 self._follow_shown()
@@ -2148,7 +2164,7 @@ class Editor(QWidget, EditorExtras):
         threading.Thread(target=work, daemon=True, name="follow").start()
 
     def _follow_shown(self):
-        self.follow_text.setText("")            # the preview moving with it says the rest
+        self._follow_say("")                    # the preview moving with it says the rest
 
     def _follow_part(self) -> list:
         """The crop's path for the part saved, in its time (none unless following)."""

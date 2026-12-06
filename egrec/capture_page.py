@@ -6,7 +6,7 @@ import os
 
 from PySide6.QtCore import QEvent, QFileInfo, QRegularExpression, QSize, Qt, QTime, QTimer, Signal
 from PySide6.QtGui import QPainter, QRegularExpressionValidator
-from PySide6.QtWidgets import (QDialog, QFileDialog, QFileIconProvider, QFrame, QGridLayout, QHBoxLayout,
+from PySide6.QtWidgets import (QBoxLayout, QDialog, QFileDialog, QFileIconProvider, QFrame, QGridLayout, QHBoxLayout,
                                QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu, QScrollArea, QSlider, QTimeEdit,
                                QToolButton, QVBoxLayout, QWidget)
 
@@ -144,6 +144,11 @@ def length_text(seconds: int) -> str:
 
 
 SMALL_PREVIEW = (300, 156)      # the preview card's width and the picture's height, beside the page
+# The page's width: the side column (the preview, Latest) is SIDE_MIN wide until the cards have all the room they ask
+# for (the Recording card's tools with their words), then grows to SIDE_MAX (a bigger preview on a big screen); the
+# cards stop at LEFT_MOST, the page centred past that (a switch 1400 px from its words is hard to pair). Too narrow for
+# both side by side, the side column goes under the cards.
+SIDE_MIN, SIDE_MAX, LEFT_MOST, PAGE_MARGIN = 300, 480, 1400, 28
 
 
 class BufferBar(QWidget):
@@ -817,9 +822,13 @@ class CapturePage(QWidget):
         body = QWidget()
         body.setObjectName("pageBody")
         scroll.setWidget(body)
-        root = QHBoxLayout(body)
-        root.setContentsMargins(28, 40 - BAND, 28, 24)
+        self._scroll = scroll
+        root = QBoxLayout(QBoxLayout.Direction.LeftToRight, body)
+        root.setContentsMargins(PAGE_MARGIN, 40 - BAND, PAGE_MARGIN, 24)
         root.setSpacing(16)
+        self._root = root
+        self._stacked = None                # the side column under the cards (a narrow window), or beside them
+        self._fitting = False
         left = QVBoxLayout()
         left.setSpacing(16)
         root.addLayout(left, 1)
@@ -952,6 +961,7 @@ class CapturePage(QWidget):
         act.addWidget(self.tools)
         kl.addLayout(act)
         row.addWidget(kc, 1)
+        self._big_cards = (rc, kc)          # half the row each: wide enough for their words (_fit_page)
 
         # ---- what's captured
         sc, sl = card(spacing=12)
@@ -1078,14 +1088,15 @@ class CapturePage(QWidget):
         left.addStretch(1)
 
         # ---- latest clips
-        right = QVBoxLayout()
+        right = QBoxLayout(QBoxLayout.Direction.TopToBottom)
         right.setSpacing(16)
         root.addLayout(right)
+        root.addStretch(0)                  # under the side column when it's under the cards (_fit_page)
+        self._left, self._right = left, right
         # ---- the preview
         self.preview_card = None
         if preview is not None:
             pc, pl = card(margins=(12, 12, 12, 12), spacing=8)
-            pc.setFixedWidth(SMALL_PREVIEW[0])
             top = QHBoxLayout()
             top.addWidget(theme.label(tr("Preview"), "Strong"))
             top.addStretch(1)
@@ -1103,7 +1114,6 @@ class CapturePage(QWidget):
             pl.addWidget(self.preview_view)
             right.addWidget(pc)
             self.preview_card = pc
-            self._left, self._right = left, right
             pc.installEventFilter(self)
             self._shape = None
             preview.frame.connect(self._picture_shape)
@@ -1111,7 +1121,7 @@ class CapturePage(QWidget):
             self._pip_tip()
             self._place_preview()
         lc, ll = card(margins=(12, 14, 12, 12), spacing=8)
-        lc.setFixedWidth(300)
+        self.latest_card = lc
         top = QHBoxLayout()
         top.addWidget(theme.label(tr("Latest"), "Strong"))
         top.addStretch(1)
@@ -1184,6 +1194,8 @@ class CapturePage(QWidget):
         self._slow = QTimer(self, interval=500, timeout=self.update_state)
         self.update_state()
         self.fill_latest()
+        self._fit_page(force=True)
+        scroll.viewport().installEventFilter(self)
 
     # ---------------------------------------------------------------- settings in and out
     def _load_settings(self):
@@ -1322,6 +1334,7 @@ class CapturePage(QWidget):
                 self.fill_sources()                     # Hindsight's windows in the list, or not
         elif key == "preview" and self.preview_card is not None:
             self.preview_card.setVisible(bool(self.settings["preview"]))
+            self._fit_page(force=True)
         elif key == "preview_large" and self.preview_card is not None:
             self._place_preview()
         elif key == "layout" and self.settings["source"] == "screens":
@@ -1561,8 +1574,51 @@ class CapturePage(QWidget):
         else:
             self._left.removeWidget(pc)
             self._right.insertWidget(0, pc)
-            pc.setFixedWidth(SMALL_PREVIEW[0])
-            self.preview_view.setFixedHeight(SMALL_PREVIEW[1])
+        self._fit_page(force=True)
+
+    def _fit_page(self, force: bool = False):
+        """The page to the window's width: the side column's width, beside the cards or under them, and the page
+        centred on a very wide screen (see SIDE_MIN)."""
+        if self._fitting or not hasattr(self, "latest_card"):
+            return                              # (or still being made)
+        self._fitting = True
+        try:
+            avail = self._scroll.viewport().width() - 2 * PAGE_MARGIN
+            gap = self._root.spacing()
+            left_min = self._left.minimumSize().width()
+            left_easy = max(self._left.sizeHint().width(), 2 * max(c.sizeHint().width() for c in self._big_cards) + 16)
+            stacked = avail < left_min + gap + SIDE_MIN
+            side = SIDE_MIN if stacked else max(SIDE_MIN, min(SIDE_MAX, avail - gap - left_easy))
+            extra = 0 if stacked else max(0, avail - gap - side - max(LEFT_MOST, left_easy))
+            m = self._root.contentsMargins()
+            margins = (PAGE_MARGIN + extra // 2, m.top(), PAGE_MARGIN + extra - extra // 2, m.bottom())
+            if (m.left(), m.top(), m.right(), m.bottom()) != margins:
+                self._root.setContentsMargins(*margins)
+            if not force and stacked == self._stacked and side == getattr(self, "_side_w", None):
+                return
+            self._stacked, self._side_w = stacked, side
+            root, right, lc, pc = self._root, self._right, self.latest_card, self.preview_card
+            beside = pc is not None and not self.settings["preview_large"]          # the preview in the side column
+            # beside: a column to the right, as tall as the page (Latest fills it); under: a row as wide as the cards
+            root.setDirection(QBoxLayout.Direction.TopToBottom if stacked else QBoxLayout.Direction.LeftToRight)
+            right.setDirection(QBoxLayout.Direction.LeftToRight if stacked else QBoxLayout.Direction.TopToBottom)
+            root.setStretch(0, 0 if stacked else 1)
+            root.setStretch(2, 1 if stacked else 0)
+            right.setStretchFactor(lc, 1)
+            if beside:
+                pc.setFixedWidth(side)
+                self.preview_view.setFixedHeight(round((side - 24) * 9 / 16))
+            if stacked:
+                lc.setMinimumWidth(0)
+                lc.setMaximumWidth(16777215)
+                shown = beside and pc.isVisibleTo(self)
+                lc.setFixedHeight(pc.sizeHint().height() if shown else 240)
+            else:
+                lc.setFixedWidth(side)
+                lc.setMinimumHeight(0)
+                lc.setMaximumHeight(16777215)
+        finally:
+            self._fitting = False
 
     def _fit_preview(self):
         """Big: as wide as the page's column and as high as the picture's shape asks (16:9 until there's a picture;
@@ -1584,7 +1640,9 @@ class CapturePage(QWidget):
                 self._fit_preview()
 
     def eventFilter(self, obj, e):
-        if obj is self.sys_row.meter and e.type() == QEvent.Type.Resize:
+        if obj is self._scroll.viewport() and e.type() == QEvent.Type.Resize:
+            self._fit_page()
+        elif obj is self.sys_row.meter and e.type() == QEvent.Type.Resize:
             self.programs.set_meter_width(obj.width())
         elif obj is getattr(self, "preview_card", None) and e.type() == QEvent.Type.Resize and self.settings["preview_large"]:
             self._fit_preview()

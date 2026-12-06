@@ -22,7 +22,7 @@ from . import eg_theme as theme
 from . import library as lib
 from . import timeline as tl
 from .editor_tools import Fold, OffsetDialog, labelled
-from .widgets import Combo, Segmented, ToggleSwitch, ask, button
+from .widgets import Combo, Segmented, ToggleSwitch, WrapCheck, ask, button
 from .i18n import tr, trn
 
 ZOOMS = [(1.0, tr("No zoom")), (1.25, "1.25×"), (1.5, "1.5×"), (2.0, "2×"), (3.0, "3×")]
@@ -102,7 +102,7 @@ class EditorExtras:
 
     def _build_picture(self, il):
         """After Speed: smooth slow motion, the size, frame rate and format, then zoom, colour and text."""
-        self.smooth = QCheckBox(tr("Smooth slow motion"))
+        self.smooth = WrapCheck(tr("Smooth slow motion"))
         self.smooth.setToolTip(tr("Makes frames in between, so slow motion doesn't stutter. Saving takes much longer."))
         self.smooth.toggled.connect(lambda _: self._edit_changed())
         self.smooth_row = labelled("", self.smooth, LABEL_W)
@@ -179,7 +179,7 @@ class EditorExtras:
         lr.setSpacing(4)
         lr.addWidget(self.lut_btn, 1)
         lr.addWidget(self.lut_clear)
-        self.sharpen = QCheckBox(tr("Sharper"))
+        self.sharpen = WrapCheck(tr("Sharper"))
         self.sharpen.setToolTip(tr("Edges a little crisper: good for a picture made smaller"))
         self.sharpen.toggled.connect(lambda _: self._edit_changed())
         self.colour_reset = button(tr("As recorded"), "link")
@@ -259,6 +259,7 @@ class EditorExtras:
         row = QHBoxLayout()
         row.setSpacing(8)
         lab = theme.label(tr("As loud as videos online"), "Body")
+        lab.setWordWrap(True)                   # longer in other languages; the panel is narrow
         self.loud = ToggleSwitch(checked=bool(self.s["export_loud"]), name=tr("As loud as videos online"))
         self.loud.toggled.connect(lambda on: self._choice("export_loud", bool(on)))
         row.addWidget(lab, 1)
@@ -271,7 +272,7 @@ class EditorExtras:
         self.fade_box.setToolTip(tr("The sound fades in at the start and out at the end"))
         self.fade_box.activated.connect(lambda _: self._choice("export_fade", float(self.fade_box.currentData())))
         il.addWidget(labelled(tr("Fade"), self.fade_box, LABEL_W))
-        self.fade_picture = QCheckBox(tr("The picture fades from and to black too"))
+        self.fade_picture = WrapCheck(tr("The picture fades from and to black too"))
         self.fade_picture.toggled.connect(lambda on: self._choice("export_fade_picture", bool(on)))
         self.fade_picture_row = labelled("", self.fade_picture, LABEL_W)
         il.addWidget(self.fade_picture_row)
