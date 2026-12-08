@@ -1704,5 +1704,8 @@
  "The clip couldn't be replaced: is it open in another program? What you made is saved as {name}.": "No se pudo reemplazar el clip: ¿está abierto en otro programa? Lo que hiciste se guardó como {name}.",
  "The old one is in the Recycle Bin.": "El anterior está en la Papelera de reciclaje.",
  "Undo: reset everything": "Deshacer: restablecer todo",
- "Where you choose; the clip stays as it is.": "Donde elijas; el clip queda igual."
+ "Where you choose; the clip stays as it is.": "Donde elijas; el clip queda igual.",
+ "{name} couldn't make {fmt} just now, so instant replay uses {fmt2} until Hindsight is started again.": "{name} no pudo generar {fmt} hace un momento, así que la repetición instantánea usa {fmt2} hasta que Hindsight se vuelva a abrir.",
+ "The graphics card couldn't make the video just now, so the processor does until Hindsight is started again. It takes time from games.": "La tarjeta gráfica no pudo generar el vídeo hace un momento, así que lo hace el procesador hasta que Hindsight se vuelva a abrir. Le quita rendimiento a los juegos.",
+ "{name} couldn't make {get} just now, so {get2} is used until Hindsight is started again.": "{name} no pudo generar {get} hace un momento, así que se usa {get2} hasta que Hindsight se vuelva a abrir."
 }

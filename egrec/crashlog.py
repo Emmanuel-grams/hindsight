@@ -2,9 +2,9 @@
 looked into afterwards, and attached to a report by the person it happened to. Nothing is sent anywhere.
 
 It holds one line at each start and close (the version, Windows), faults in Hindsight itself (a Python error with where
-it happened; a hard crash of the whole process, written by faulthandler), FFmpeg's last words when it stops, and the
-warnings and errors Hindsight showed. Kept small: past 1 MB at a start, the log becomes hindsight.1.log (the one before
-that goes)."""
+it happened; a hard crash of the whole process, with the module it happened in and the Python stacks), FFmpeg's last
+words when it stops, and the warnings and errors Hindsight showed. Kept small: past 1 MB at a start, the log becomes
+hindsight.1.log (the one before that goes)."""
 from __future__ import annotations
 
 import faulthandler
@@ -20,7 +20,7 @@ MAX_BYTES = 1 << 20
 NAME = "hindsight.log"
 
 on_fault = None                 # called once (from any thread) after the first fault is written: Hindsight says so
-_file = None                    # the open log; faulthandler writes into it on a hard crash
+_file = None                    # the open log; egcapture.dll writes into it on a hard crash (_last_chance)
 _lock = threading.Lock()
 _told = False
 
@@ -58,6 +58,29 @@ def fault(kind, value, tb, where: str = ""):
             pass
 
 
+def _last_chance(f) -> bool:
+    """A hard crash is written by egcapture.dll's handler for an exception nothing handled (egc_crash_log), not by
+    faulthandler.enable: on Windows that one is a first-chance handler, so it wrote every access violation that a driver
+    or a shell extension raised and handled itself (the folder picker's, say) as fatal, reading every thread's stack
+    while they ran. That read crashed Hindsight in python312.dll (2026-12-06, choosing a folder and saving a clip)."""
+    try:
+        import ctypes
+        import msvcrt
+        from . import paths
+        fn = ctypes.CDLL(str(paths.bin_dir() / "egcapture.dll")).egc_crash_log
+        fn.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+        fn.restype = ctypes.c_int
+        api = ctypes.pythonapi
+
+        def address(name):
+            return ctypes.cast(getattr(api, name), ctypes.c_void_p).value
+        fd = f.fileno()
+        return bool(fn(msvcrt.get_osfhandle(fd), fd, address("_Py_DumpTraceback"),
+                       address("_Py_DumpTracebackThreads"), address("PyGILState_GetThisThreadState")))
+    except (OSError, AttributeError, ValueError):
+        return False
+
+
 def setup(version: str):
     """Opens the log and catches what would otherwise be lost: in the installed program there's no console, so an
     error in Hindsight would leave no trace at all."""
@@ -73,7 +96,8 @@ def setup(version: str):
         return
     how = "installed" if getattr(sys, "frozen", False) else "from source"
     write(f"Hindsight {version} started ({how}; Windows {platform.version()}, Python {platform.python_version()})")
-    faulthandler.enable(_file, all_threads=True)
+    if not _last_chance(_file):
+        faulthandler.enable(_file, all_threads=False)    # without the DLL: this thread's stack only (see _last_chance)
 
     before = sys.excepthook
 

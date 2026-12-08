@@ -1379,8 +1379,16 @@ class SettingsPage(QWidget):
             ok = any(self.codec.itemData(i) in e.works for e in want)
             model.item(i).setEnabled(ok)
         self.codec.setCurrentIndex(max(0, self.codec.findData(self.s["codec"])))
-        self.codec_row.set_text(CODEC_NOTES.get(codec, "") if codec == self.s["codec"] else
-                                tr("{get} isn't possible with {name}; {get2} is used.", get=encoders.CODEC_NAMES.get(self.s['codec']), name=enc.name, get2=encoders.CODEC_NAMES.get(codec)))
+        failed = [e for e in encoders.ENCODERS if self.s["codec"] in e.failed]
+        if codec == self.s["codec"]:
+            note = CODEC_NOTES.get(codec, "")
+        elif failed:
+            note = tr("{name} couldn't make {get} just now, so {get2} is used until Hindsight is started again.",
+                      name=failed[0].name, get=encoders.CODEC_NAMES.get(self.s["codec"]),
+                      get2=encoders.CODEC_NAMES.get(codec))
+        else:
+            note = tr("{get} isn't possible with {name}; {get2} is used.", get=encoders.CODEC_NAMES.get(self.s['codec']), name=enc.name, get2=encoders.CODEC_NAMES.get(codec))
+        self.codec_row.set_text(note)
         self.codec_row.set_error("")
         self._quality_text()                            # Lossless: whether this encoder can, now that it's known
 

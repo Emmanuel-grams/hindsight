@@ -1549,6 +1549,91 @@ API void egc_watch_sessions(int on) {
 
 API LONG egc_sessions_seen(void) { return g_sessions_seen; }
 
+/* ------------------------------------------------------------------ the crash log
+   Written only for an exception nothing handled (Windows' last chance before the process ends): the code, the module
+   and offset it happened in, then the Python stack of the thread it happened on and of the others. Python's own
+   faulthandler is a first-chance handler on Windows: it wrote every access violation a driver or a shell extension
+   (the folder picker's) raised and caught itself as "fatal", reading every thread's stack while they ran, and that
+   read crashed Hindsight (in python312.dll's _Py_DumpTraceback, 2026-12-06). */
+
+typedef void (*py_dump_fn)(int fd, void *tstate);
+typedef const char *(*py_dump_all_fn)(int fd, void *interp, void *tstate);
+typedef void *(*py_tstate_fn)(void);
+static HANDLE g_crash_file;
+static int g_crash_fd = -1;
+static py_dump_fn g_py_dump;
+static py_dump_all_fn g_py_dump_all;
+static py_tstate_fn g_py_tstate;
+static LPTOP_LEVEL_EXCEPTION_FILTER g_crash_prev;
+static volatile LONG g_crashed;
+
+static void crash_put(const char *s) {
+    DWORD n;
+    SetFilePointer(g_crash_file, 0, NULL, FILE_END);
+    WriteFile(g_crash_file, s, (DWORD)lstrlenA(s), &n, NULL);
+}
+
+static char *crash_hex(char *p, ULONG_PTR v) {
+    char tmp[17];
+    int n = 0;
+    do { tmp[n++] = "0123456789ABCDEF"[v & 15]; v >>= 4; } while (v && n < 16);
+    *p++ = '0'; *p++ = 'x';
+    while (n) *p++ = tmp[--n];
+    *p = 0;
+    return p;
+}
+
+static LONG WINAPI crash_filter(EXCEPTION_POINTERS *e) {
+    if (InterlockedExchange(&g_crashed, 1) == 0 && g_crash_file) {
+        EXCEPTION_RECORD *r = e->ExceptionRecord;
+        char path[MAX_PATH] = "an unknown module", line[MAX_PATH + 160], *p;
+        HMODULE m = NULL;
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               (LPCSTR)r->ExceptionAddress, &m) && m)
+            GetModuleFileNameA(m, path, MAX_PATH);
+        const char *base = strrchr(path, '\\');
+        base = base ? base + 1 : path;
+        lstrcpyA(line, "\nWindows fatal exception ");
+        p = crash_hex(line + lstrlenA(line), r->ExceptionCode);
+        lstrcpyA(p, " in ");
+        lstrcatA(line, base);
+        lstrcatA(line, "+");
+        crash_hex(line + lstrlenA(line), (ULONG_PTR)r->ExceptionAddress - (ULONG_PTR)m);
+        if (r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && r->NumberParameters >= 2) {
+            lstrcatA(line, r->ExceptionInformation[0] == 1 ? ", writing " : r->ExceptionInformation[0] == 8 ?
+                     ", running " : ", reading ");
+            crash_hex(line + lstrlenA(line), r->ExceptionInformation[1]);
+        }
+        lstrcatA(line, "\n");
+        crash_put(line);
+        void *ts = g_py_tstate ? g_py_tstate() : NULL;
+        if (ts && g_py_dump) {
+            g_py_dump(g_crash_fd, ts);                  /* "Stack (most recent call first):" and its lines */
+        } else {
+            crash_put("(on a thread that isn't running Python)\n");
+        }
+        FlushFileBuffers(g_crash_file);
+        if (g_py_dump_all) {                        /* the process ends anyway: the others, for what they were doing */
+            crash_put("All threads:\n");
+            g_py_dump_all(g_crash_fd, NULL, ts);
+            FlushFileBuffers(g_crash_file);
+        }
+    }
+    return g_crash_prev ? g_crash_prev(e) : EXCEPTION_CONTINUE_SEARCH;
+}
+
+/* file: the log's handle (for the lines written here); fd: the same file as Python's C runtime knows it (for Python's
+   stack dumps); the three Python functions by address (ctypes.pythonapi). */
+API int egc_crash_log(void *file, int fd, void *dump, void *dump_all, void *tstate) {
+    g_crash_file = (HANDLE)file;
+    g_crash_fd = fd;
+    g_py_dump = (py_dump_fn)dump;
+    g_py_dump_all = (py_dump_all_fn)dump_all;
+    g_py_tstate = (py_tstate_fn)tstate;
+    g_crash_prev = SetUnhandledExceptionFilter(crash_filter);
+    return 1;
+}
+
 /* ------------------------------------------------------------------ filters on a source (egfx.h) */
 
 #include "egfx.h"

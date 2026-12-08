@@ -98,7 +98,8 @@ The game in these pictures, Starfall Circuit, was made up for them.
 - **The graphics card does the work.** NVIDIA NVENC, AMD AMF or Intel Quick Sync, found by trying each one; H.264, HEVC
   or AV1 (Settings › Video › Video format: on game footage AV1 gave the same picture in files about 40 % smaller than
   H.264, HEVC about 45 % smaller at nearly the same picture; saves for sharing stay H.264). The processor (x264) only
-  when there's no other way. Settings › Video › Advanced encoding: constant quality,
+  when there's no other way: if the card's encoder doesn't start in one format, instant replay goes on in another of
+  the card's, and says so. Settings › Video › Advanced encoding: constant quality,
   around a bitrate or a steady bitrate; key pictures every 0.5, 1 or 2 seconds; speed against quality, B-frames and
   look-ahead. When the encoder falls behind, the Capture page says frames are being lost and what to change. Sound as
   192 kbit/s AAC (up to 320) or FLAC, the sound as it was captured.

@@ -2412,6 +2412,14 @@ class Engine(QObject):
         self._restart()
         return True
 
+    def _encoder_error(self, err: str) -> bool:
+        """Whether FFmpeg's last words are about the video encoder ("[hevc_nvenc @ …] OpenEncodeSessionEx failed",
+        "Error while opening encoder"), not the capture, a camera or a pipe."""
+        low = err.lower()
+        name = self.encoder.codecs.get(self.codec, "")
+        return bool(name and name in low) or any(w in low for w in ("encoder", "nvenc", "encodeapi", "_amf", "_qsv",
+                                                                    "mfx"))
+
     def _crashed(self, sess: Session):
         err = "\n".join(list(sess.stderr)[-6:]) or tr("FFmpeg stopped.")
         quick = time.monotonic() - sess.started < 5
@@ -2472,10 +2480,21 @@ class Engine(QObject):
             return
         if self.replay_active and self._restart_tries < 2:
             self._restart_tries += 1
-            if quick and self.s["encoder"] == "auto" and self.encoder.gpu:
-                # the graphics card's encoder didn't start: next time, the processor
-                self.encoder.works.discard(self.codec)
-            self.notice.emit(tr("Capture stopped and is starting again. ({detail})", detail=detail), "warn", "")
+            moved = ""
+            if self.s["encoder"] == "auto" and self.encoder.gpu and self._encoder_error(err):
+                # the graphics card's encoder didn't start that format: another of the card's next time (the processor
+                # only when none of them does), until Hindsight starts again. A stop that isn't the encoder's (the
+                # capture, a camera) leaves the encoder as it is.
+                was, fmt = self.encoder, self.codec
+                was.failed.add(fmt)
+                enc, codec = encoders.choose("auto", self.s["codec"])
+                names = encoders.CODEC_NAMES
+                moved = (tr("{name} couldn't make {fmt} just now, so instant replay uses {fmt2} until Hindsight is "
+                            "started again.", name=was.name, fmt=names[fmt], fmt2=names[codec]) if enc.gpu else
+                         tr("The graphics card couldn't make the video just now, so the processor does until Hindsight "
+                            "is started again. It takes time from games."))
+                crashlog.write(f"Encoder {was.key} {fmt} failed; instant replay goes on with {enc.key} {codec}")
+            self.notice.emit(moved or tr("Capture stopped and is starting again. ({detail})", detail=detail), "warn", "")
             self.replay_active = False
             QTimer.singleShot(1500, self.start_replay)
         else:

@@ -24,6 +24,10 @@ class Encoder:
     gpu: bool
     feed: str                       # d3d11 (takes the captured frames as they are), qsv (mapped), sw (copied to memory)
     works: set[str] = field(default_factory=set)
+    failed: set[str] = field(default_factory=set)       # formats that didn't start just now (until Hindsight starts again)
+
+    def ready(self, codec: str) -> bool:
+        return codec in self.works and codec not in self.failed
 
 
 ENCODERS = [
@@ -140,16 +144,35 @@ def probed() -> bool:
     return _state["done"]
 
 
+FALLBACK = ("h264", "hevc", "av1")
+
+
 def choose(want: str, codec: str) -> tuple[Encoder, str]:
-    """The encoder to use for the setting ("auto" or a key) and codec: falls back to H.264, then to the processor."""
+    """The encoder to use for the setting ("auto" or a key) and codec. A chosen encoder makes the format asked for, or
+    another of its own. Automatic takes a graphics card first: the format asked for, or, when the card can't make it
+    (or it didn't start just now), another the card makes; the processor makes a format only no graphics card here
+    makes, or the video when no graphics card's encoder works (in H.264 once a card's formats failed: x264 takes several
+    times less of the processor than x265). The processor's HEVC is never taken in place of a card's that failed once:
+    it took more than a third of a 24-thread processor, at the cost of the game."""
     usable = [e for e in ENCODERS if e.works] or [ENCODERS[-1]]
-    order = [e for e in usable if e.key == want] + [e for e in usable if e.gpu] + [e for e in usable if not e.gpu]
-    for e in order:
-        if codec in e.works:
+    picked = [e for e in usable if e.key == want]
+    gpus = [e for e in usable if e.gpu]
+    cpus = [e for e in usable if not e.gpu]
+    for e in picked:
+        for c in (codec,) + FALLBACK:
+            if e.ready(c):
+                return e, c
+    for e in gpus:
+        if e.ready(codec):
             return e, codec
-    for e in order:
-        if "h264" in e.works:
-            return e, "h264"
+    if not any(codec in e.works for e in gpus):
+        for e in cpus:
+            if e.ready(codec):
+                return e, codec
+    for e in gpus + cpus:
+        for c in FALLBACK:
+            if e.ready(c):
+                return e, c
     return ENCODERS[-1], "h264"
 
 
