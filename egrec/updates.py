@@ -31,7 +31,7 @@ REPO = "Emmanuel-grams/hindsight"
 PAGE = f"https://github.com/{REPO}"
 ISSUES = f"{PAGE}/issues"
 URL = f"https://api.github.com/repos/{REPO}/releases/latest"     # its answer: the newest release's tag and page
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 # the public half of Hindsight's release key (tools/release.py keygen); the secret half never leaves the PC that
 # makes the releases
 PUBLIC_KEY = bytes.fromhex("dc1e9986155413750e891cccbe8cdc24c7112bda476a42e973f0c87a9ebd410c")
