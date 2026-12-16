@@ -32,6 +32,17 @@ _u.SendMessageTimeoutW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM
 _u.GetClassLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
 _u.GetClassLongPtrW.restype = ctypes.c_size_t
 _u.GetForegroundWindow.restype = wintypes.HWND
+_u.FindWindowExW.argtypes = [wintypes.HWND, wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR]
+_u.FindWindowExW.restype = wintypes.HWND
+_adv = ctypes.WinDLL("advapi32", use_last_error=True)
+_adv.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+_adv.GetTokenInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+                                     ctypes.POINTER(wintypes.DWORD)]
+_adv.GetSidSubAuthorityCount.argtypes = [ctypes.c_void_p]
+_adv.GetSidSubAuthorityCount.restype = ctypes.POINTER(ctypes.c_ubyte)
+_adv.GetSidSubAuthority.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+_adv.GetSidSubAuthority.restype = ctypes.POINTER(wintypes.DWORD)
+_k.GetCurrentProcess.restype = wintypes.HANDLE
 _u.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
 _k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
 _k.OpenProcess.restype = wintypes.HANDLE
@@ -84,13 +95,13 @@ class Monitor:
 
 def _screens() -> list[tuple[int, int, str, float]]:
     """Qt's screens: (left, top in Windows' pixels, the monitor's name, refresh rate). Qt reads the names from Windows'
-    display configuration; its positions are its own pixels, which are Windows' divided by each screen's scale."""
+    display configuration, and keeps each screen's top left corner as Windows has it (only sizes are scaled)."""
     out = []
     try:
         from PySide6.QtGui import QGuiApplication
         for s in QGuiApplication.screens():
-            g, r = s.geometry(), s.devicePixelRatio()
-            out.append((round(g.x() * r), round(g.y() * r), (s.model() or s.name() or "").strip(), s.refreshRate()))
+            g = s.geometry()
+            out.append((g.x(), g.y(), (s.model() or s.name() or "").strip(), s.refreshRate()))
     except Exception:
         pass
     return out
@@ -357,9 +368,21 @@ class Window:
         return f"{t}" + (f"  ·  {app}" if app and app.lower() not in self.title.lower() else "")
 
 
+def _owner(hwnd: int) -> int:
+    """The window whose program a window belongs to. A Store app's window is a frame of ApplicationFrameHost.exe's
+    (the same program for every Store app) with the app's own window inside it while the app runs: that one's."""
+    cb = ctypes.create_unicode_buffer(32)
+    if _u.GetClassNameW(hwnd, cb, 32) and cb.value == "ApplicationFrameWindow":
+        inner = _u.FindWindowExW(hwnd, None, "Windows.UI.Core.CoreWindow", None)
+        if inner:
+            return int(inner)
+    return hwnd
+
+
 def exe_of(hwnd: int) -> str:
+    """The program file a window belongs to (a Store app's own, not ApplicationFrameHost.exe), "" if unknown."""
     pid = wintypes.DWORD()
-    _u.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    _u.GetWindowThreadProcessId(_owner(hwnd), ctypes.byref(pid))
     h = _k.OpenProcess(0x1000, False, pid.value)          # PROCESS_QUERY_LIMITED_INFORMATION
     if not h:
         return ""
@@ -445,6 +468,73 @@ def find_window(title: str, exe: str) -> Window | None:
     if w is None and exe:
         w = next((x for x in ws if x.exe.lower() == exe.lower()), None)
     return w
+
+
+_u.OpenInputDesktop.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+_u.OpenInputDesktop.restype = wintypes.HANDLE
+_u.GetUserObjectInformationW.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+                                         ctypes.POINTER(wintypes.DWORD)]
+_u.CloseDesktop.argtypes = [wintypes.HANDLE]
+
+
+def _integrity(process) -> int | None:
+    """A process's integrity level (0x2000 a program as the person runs it, 0x3000 as administrator), or None when
+    its token can't be read (it has more rights than this one)."""
+    tok = wintypes.HANDLE()
+    if not _adv.OpenProcessToken(process, 0x0008, ctypes.byref(tok)):           # TOKEN_QUERY
+        return None
+    try:
+        buf = ctypes.create_string_buffer(256)
+        need = wintypes.DWORD(0)
+        if not _adv.GetTokenInformation(tok, 25, buf, len(buf), ctypes.byref(need)):     # TokenIntegrityLevel
+            return None
+        sid = ctypes.c_void_p.from_buffer(buf).value                           # TOKEN_MANDATORY_LABEL.Label.Sid
+        n = _adv.GetSidSubAuthorityCount(sid)[0]
+        return int(_adv.GetSidSubAuthority(sid, n - 1)[0]) if n else None
+    finally:
+        _k.CloseHandle(tok)
+
+
+_own_level: int | None = None
+
+
+def above_us(hwnd: int) -> bool:
+    """Whether a window's program runs with more rights than Hindsight (as administrator): Windows then keeps its
+    input from Hindsight (UIPI), so the keys and clicks pressed in it can't be read."""
+    global _own_level
+    if _own_level is None:
+        _own_level = _integrity(_k.GetCurrentProcess()) or 0x2000
+    if _own_level >= 0x3000:
+        return False                                        # Hindsight runs as administrator itself
+    pid = wintypes.DWORD()
+    _u.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    if not pid.value:
+        return False
+    h = _k.OpenProcess(0x1000, False, pid.value)          # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return False
+    try:
+        level = _integrity(h)
+    finally:
+        _k.CloseHandle(h)
+    return level is None or level > _own_level
+
+
+def desktop_ready() -> bool:
+    """Whether the screen can be captured now: the desktop taking input is the person's own ("Default"), not the
+    secure one Windows shows for a UAC prompt, the lock or sign-in screen or Ctrl+Alt+Del. While that one is shown,
+    Desktop Duplication loses the screen (FFmpeg's ddagrab ends) and can't get it back."""
+    h = _u.OpenInputDesktop(0, False, 0x0001)               # DESKTOP_READOBJECTS; refused for the secure desktop
+    if not h:
+        return False
+    try:
+        name = ctypes.create_unicode_buffer(64)
+        need = wintypes.DWORD(0)
+        if _u.GetUserObjectInformationW(h, 2, name, ctypes.sizeof(name), ctypes.byref(need)):     # UOI_NAME
+            return name.value.lower() == "default"
+        return True
+    finally:
+        _u.CloseDesktop(h)
 
 
 def foreground() -> Window | None:

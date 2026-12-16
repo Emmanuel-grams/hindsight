@@ -37,7 +37,7 @@ use windows::Win32::Media::Audio::{
     eCapture, eCommunications, eConsole, eRender, AudioCategory_Other, AudioClientProperties, AudioSessionState,
     AudioSessionStateActive, EDataFlow, IActivateAudioInterfaceAsyncOperation, IActivateAudioInterfaceCompletionHandler,
     IActivateAudioInterfaceCompletionHandler_Impl, IAudioCaptureClient, IAudioClient, IAudioClient2,
-    IAudioSessionControl2, IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
+    IAudioSessionControl, IAudioSessionControl2, IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
     AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED,
     AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_DEVICE_IN_USE, AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED,
     AUDCLNT_E_SERVICE_NOT_RUNNING, AUDCLNT_E_UNSUPPORTED_FORMAT, AUDCLNT_SHAREMODE, AUDCLNT_SHAREMODE_EXCLUSIVE,
@@ -1071,6 +1071,15 @@ fn open(cap: &Capture, req: &Request, ev: HANDLE) -> Result<Session, String> {
             if hr.is_err() {
                 return Err(say("The device can't be started", hr));
             }
+            if !req.loopback {
+                // A microphone that is Windows' communications device, opened, would have Windows turn every other
+                // sound down as for a call (Sound settings › Communications, 80 % by default): a recording isn't a
+                // call. Asked before the stream starts, as it must be; nothing else changes if it can't be.
+                let sc = unsafe { client.GetService::<IAudioSessionControl>() };
+                if let Ok(sc2) = sc.and_then(|s| s.cast::<IAudioSessionControl2>()) {
+                    let _ = unsafe { sc2.SetDuckingPreference(BOOL(1)) };
+                }
+            }
         }
         ac = client;
         d = Some(dev);
@@ -1079,7 +1088,7 @@ fn open(cap: &Capture, req: &Request, ev: HANDLE) -> Result<Session, String> {
     fmt.align = (fmt.bits / 8).wrapping_mul(fmt.channels);
     // (beyond the C: a frame we'd read must fit in the frames Windows hands over, or we'd read past its buffer)
     if !known || fmt.rate <= 0 || fmt.align <= 0 || fmt.align > block {
-        return Err(say("The device's format isn't one EG Recorder knows", AUDCLNT_E_UNSUPPORTED_FORMAT));
+        return Err(say("The device's format isn't one Hindsight knows", AUDCLNT_E_UNSUPPORTED_FORMAT));
     }
     let _ = unsafe { ac.SetEventHandle(WinHandle(ev)) };
     let cc: IAudioCaptureClient = unsafe { ac.GetService() }.map_err(|e| say("The device can't be read", e.code()))?;

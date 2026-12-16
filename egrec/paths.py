@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import ctypes
+import json
 import os
 import sys
+import threading
 from pathlib import Path
 
 APP_NAME = "Hindsight"
@@ -148,6 +150,44 @@ def migrate() -> list[str]:
     except OSError:
         pass
     return moved
+
+
+def save_text(path, text: str, keep: bool = False):
+    """A small file written so that a crash or a power cut at any moment leaves the old one or the new one whole:
+    beside it first, forced onto the disk, then put in its place by a rename (which the file system keeps in its
+    journal). Without the forcing, a power cut can leave the renamed file empty. keep: the one before stays as
+    <name>.bak, which load_json falls back on. Raises OSError."""
+    path = Path(path)
+    tmp = path.with_name(f"{path.name}.{threading.get_ident()}.tmp")
+    attrs = ctypes.windll.kernel32.GetFileAttributesW(str(path)) if sys.platform == "win32" else -1
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        if attrs not in (-1, 0xFFFFFFFF) and attrs & 0x2:
+            ctypes.windll.kernel32.SetFileAttributesW(str(tmp), 0x2)        # a hidden one (a clip's notes) stays so
+        if keep and path.exists():
+            os.replace(path, path.with_name(path.name + ".bak"))
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def load_json(path, default=None):
+    """A file save_text wrote, read as JSON; its .bak (the one before) when it's missing or damaged; default when
+    neither can be read."""
+    path = Path(path)
+    for p in (path, path.with_name(path.name + ".bak")):
+        try:
+            return json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+    return default
 
 
 def no_window() -> int:

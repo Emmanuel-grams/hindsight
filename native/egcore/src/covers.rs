@@ -217,7 +217,34 @@ struct WinInfo {
     wr: RECT,
     bounds: Rect,
     cloaked: bool,
+    frame: bool, // a Store app's frame (see owner_of)
     seen: Instant,
+}
+
+/// "ApplicationFrameWindow" and "Windows.UI.Core.CoreWindow", as Windows takes them.
+const FRAME_CLASS: [u16; 23] = wide_lit(b"ApplicationFrameWindow");
+const CORE_CLASS: [u16; 27] = wide_lit(b"Windows.UI.Core.CoreWindow");
+
+const fn wide_lit<const N: usize>(s: &[u8]) -> [u16; N] {
+    let mut out = [0u16; N];
+    let mut i = 0;
+    while i < s.len() {
+        out[i] = s[i] as u16;
+        i += 1;
+    }
+    out
+}
+
+/// The window whose program a window belongs to. A Store app's window is a frame of ApplicationFrameHost.exe's (the
+/// same program for every Store app) with the app's own window inside it while the app runs: that one's.
+fn owner_of(hwnd: HWND, frame: bool) -> HWND {
+    if frame {
+        let inner = unsafe { FindWindowExW(hwnd, std::ptr::null_mut(), CORE_CLASS.as_ptr(), std::ptr::null()) };
+        if !inner.is_null() {
+            return inner;
+        }
+    }
+    hwnd
 }
 
 thread_local! {
@@ -267,17 +294,17 @@ fn forget_programs(seen: &[u32]) {
     });
 }
 
-/// Where a window is as it is seen (without the invisible borders it has for resizing), and whether it's cloaked
-/// (on another virtual desktop, or a suspended app): asked of the window manager only when the window has moved
-/// or changed, otherwise remembered.
-fn window_info(hwnd: HWND, wr: RECT, now: Instant) -> (Rect, bool) {
+/// Where a window is as it is seen (without the invisible borders it has for resizing), whether it's cloaked (on
+/// another virtual desktop, or a suspended app) and whether it's a Store app's frame: asked of the window manager
+/// only when the window has moved or changed, otherwise remembered.
+fn window_info(hwnd: HWND, wr: RECT, now: Instant) -> (Rect, bool, bool) {
     let key = hwnd as isize;
     let changed = CHANGED.with(|c| c.borrow().contains(&key));
     let cached = WIN_CACHE.with(|c| {
         c.borrow().get(&key).and_then(|w| {
             let same = w.wr.left == wr.left && w.wr.top == wr.top && w.wr.right == wr.right && w.wr.bottom == wr.bottom;
             if same && !changed && now.duration_since(w.seen) < Duration::from_secs(2) {
-                Some((w.bounds, w.cloaked))
+                Some((w.bounds, w.cloaked, w.frame))
             } else {
                 None
             }
@@ -294,10 +321,13 @@ fn window_info(hwnd: HWND, wr: RECT, now: Instant) -> (Rect, bool) {
     let mut cl = 0u32;
     let cloaked =
         unsafe { DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED as _, &mut cl as *mut u32 as *mut c_void, 4) } >= 0 && cl != 0;
+    let mut class = [0u16; 32];
+    let n = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) } as usize;
+    let frame = n == FRAME_CLASS.len() - 1 && class[..n] == FRAME_CLASS[..n];
     WIN_CACHE.with(|c| {
-        c.borrow_mut().insert(key, WinInfo { wr, bounds, cloaked, seen: now });
+        c.borrow_mut().insert(key, WinInfo { wr, bounds, cloaked, frame, seen: now });
     });
-    (bounds, cloaked)
+    (bounds, cloaked, frame)
 }
 
 /// Whether a window hides what is behind it in a capture: shown in captures, and not see-through.
@@ -338,7 +368,7 @@ pub fn visible(names: &[String]) -> Vec<Rect> {
             continue;
         }
         alive.push(k);
-        let (bounds, cloaked) = window_info(hwnd, wr, now);
+        let (bounds, cloaked, frame) = window_info(hwnd, wr, now);
         if cloaked || bounds.empty() {
             continue;
         }
@@ -348,7 +378,7 @@ pub fn visible(names: &[String]) -> Vec<Rect> {
             continue; // not in captures at all: neither covered nor in front of anything
         }
         let mut pid = 0u32;
-        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        unsafe { GetWindowThreadProcessId(owner_of(hwnd, frame), &mut pid) };
         let chosen = pid != 0 && {
             if !pids.contains(&pid) {
                 pids.push(pid);

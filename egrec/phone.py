@@ -6,6 +6,7 @@ three things (the page, the clip's picture, the clip) and never a path asked for
 time, whether Hindsight may take connections on private networks."""
 from __future__ import annotations
 
+import ctypes
 import hmac
 import html
 import ipaddress
@@ -17,6 +18,7 @@ import socket
 import threading
 import time
 import urllib.parse
+from ctypes import wintypes
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from socketserver import TCPServer
 
@@ -38,9 +40,83 @@ MAX_CLIENTS = 6            # connections at once
 CHUNK = 1 << 20            # bytes read and sent at a time
 
 
+class _Unicast(ctypes.Structure):
+    pass
+
+
+_Unicast._fields_ = [("length", wintypes.ULONG), ("flags", wintypes.DWORD), ("next", ctypes.POINTER(_Unicast)),
+                     ("sockaddr", ctypes.c_void_p), ("sockaddr_len", ctypes.c_int)]
+
+
+class _Adapter(ctypes.Structure):
+    pass
+
+
+_Adapter._fields_ = [("length", wintypes.ULONG), ("if_index", wintypes.DWORD), ("next", ctypes.POINTER(_Adapter)),
+                     ("adapter_name", ctypes.c_char_p), ("unicast", ctypes.POINTER(_Unicast)),
+                     ("anycast", ctypes.c_void_p), ("multicast", ctypes.c_void_p), ("dns", ctypes.c_void_p),
+                     ("dns_suffix", ctypes.c_wchar_p), ("description", ctypes.c_wchar_p),
+                     ("friendly_name", ctypes.c_wchar_p), ("physical", ctypes.c_ubyte * 8),
+                     ("physical_len", wintypes.ULONG), ("flags", wintypes.ULONG), ("mtu", wintypes.ULONG),
+                     ("if_type", wintypes.ULONG), ("oper_status", ctypes.c_int), ("ipv6_if_index", wintypes.DWORD),
+                     ("zone_indices", wintypes.ULONG * 16), ("prefix", ctypes.c_void_p),
+                     ("tx_speed", ctypes.c_uint64), ("rx_speed", ctypes.c_uint64), ("wins", ctypes.c_void_p),
+                     ("gateway", ctypes.c_void_p)]
+
+# adapters a phone on the same Wi-Fi can't reach this PC through: VPNs and tunnels (they take the internet's route
+# while on), virtual machines' and WSL's own networks
+_NOT_LAN = ("virtual", "vpn", "tap-", "tunnel", "wireguard", "wintun", "tailscale", "zerotier", "hamachi", "anyconnect",
+            "fortinet", "pangp", "nordlynx", "openvpn", "hyper-v", "vethernet", "virtualbox", "vmware", "wsl",
+            "loopback", "bluetooth")
+
+
+def _adapters() -> list[tuple[str, str, int]]:
+    """(IPv4 address, the adapter's name, rank) of the adapters that are up: 0 a Wi-Fi or cable adapter with a way
+    out (a gateway), 1 another adapter with one, 2 one without, 3 a VPN's or a virtual machine's."""
+    out = []
+    try:
+        get = ctypes.WinDLL("iphlpapi").GetAdaptersAddresses
+        get.argtypes = [wintypes.ULONG, wintypes.ULONG, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(wintypes.ULONG)]
+        get.restype = wintypes.ULONG
+        flags = 0x2 | 0x4 | 0x8 | 0x80          # skip anycast, multicast, DNS servers; include gateways
+        size = wintypes.ULONG(16 << 10)
+        for _ in range(3):
+            buf = ctypes.create_string_buffer(size.value)
+            r = get(2, flags, None, buf, ctypes.byref(size))                    # AF_INET
+            if r != 111:                                                        # ERROR_BUFFER_OVERFLOW: bigger
+                break
+        if r != 0:
+            return []
+        a = ctypes.cast(buf, ctypes.POINTER(_Adapter))
+        while a:
+            ad = a.contents
+            if ad.oper_status == 1:                                             # up
+                name = ad.friendly_name or ""
+                text = f"{name} {ad.description or ''}".lower()
+                virtual = any(k in text for k in _NOT_LAN) or ad.if_type in (23, 53, 131)   # PPP, virtual, tunnel
+                rank = 3 if virtual else (0 if ad.if_type in (6, 71) else 1) if ad.gateway else 2
+                u = ad.unicast
+                while u:
+                    sa = u.contents.sockaddr
+                    if sa and ctypes.c_ushort.from_address(sa).value == 2:      # AF_INET
+                        out.append((socket.inet_ntoa(ctypes.string_at(sa + 4, 4)), name, rank))
+                    u = u.contents.next
+            a = ad.next
+    except (OSError, AttributeError, ValueError):
+        return []
+    return out
+
+
+def address_names() -> dict[str, str]:
+    """Each address's adapter, as Windows names it ("Wi-Fi", "Ethernet 2"), for choosing among them."""
+    return {a: n for a, n, _ in _adapters() if n}
+
+
 def local_addresses() -> list[str]:
-    """This PC's private IPv4 addresses, the one its internet traffic leaves by first (the Wi-Fi or the cable,
-    usually). A UDP socket "connected" to a documentation address only picks the route: nothing is sent."""
+    """This PC's private IPv4 addresses a phone on the same network may reach it at, the likeliest first: a Wi-Fi or
+    cable adapter's, the one the internet traffic leaves by first among them, before a VPN's or a virtual machine's
+    (which a phone can't reach; a VPN that's on takes the internet's route). A UDP socket "connected" to a
+    documentation address only picks the route: nothing is sent."""
     found = []
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
@@ -60,6 +136,8 @@ def local_addresses() -> list[str]:
             continue
         if ip.is_private and not ip.is_loopback and not ip.is_link_local and a not in out:
             out.append(a)
+    ranks = {a: r for a, _, r in _adapters()}
+    out.sort(key=lambda a: ranks.get(a, 2))      # stable: the internet's route first among equals
     return out
 
 
@@ -491,8 +569,9 @@ class PhoneDialog(QDialog):
         except OSError:
             self.what.setText(os.path.basename(path))
         addrs = local_addresses()
+        names = address_names() if len(addrs) > 1 else {}
         for a in addrs:
-            self.net.addItem(a, a)
+            self.net.addItem(f"{a}  ·  {names[a]}" if names.get(a) else a, a)
         self.net_row.setVisible(len(addrs) > 1)
         if not addrs:
             self._say(tr("This PC isn't on a local network (Wi-Fi or a cable), so a phone can't reach it."), "bad")

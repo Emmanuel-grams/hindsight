@@ -62,7 +62,9 @@ class PieceServer(threading.Thread):
         return f"{self.base}{BS}seg_{n:06d}.ts"
 
     def _make(self, n: int):
-        h = _k.CreateNamedPipeW(self._pipe_name(n), PIPE_ACCESS_INBOUND, PIPE_TYPE_BYTE, 1, 1 << 20, 1 << 20, 0, None)
+        # only for this PC (PIPE_REJECT_REMOTE_CLIENTS): Windows would otherwise let another computer open it
+        h = _k.CreateNamedPipeW(self._pipe_name(n), PIPE_ACCESS_INBOUND, PIPE_TYPE_BYTE | 0x8, 1, 1 << 20, 1 << 20, 0,
+                                None)
         return None if not h or h == INVALID else h
 
     def run(self):

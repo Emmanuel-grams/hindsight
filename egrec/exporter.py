@@ -496,7 +496,7 @@ def _picture(g: _Graph, job: Job, p: Plan, video: str, textfile: str = "", srt: 
     if logo and logo.path and os.path.exists(logo.path):     # a picture over it: under the text, faded with the rest
         lw, mx, my = edits.logo_place(logo, W, H)
         lg, o = g.label("lg"), g.label("lo")
-        g.add(f"movie={edits.esc(edits.safe_file(logo.path))},scale={lw}:-2:flags=lanczos,format=rgba,"
+        g.add(f"movie={edits.esc(logo.path)},scale={lw}:-2:flags=lanczos,format=rgba,"
               f"colorchannelmixer=aa={min(1.0, max(0.05, logo.opacity)):.3f}{lg}")
         x = f"{mx}" if logo.where in ("tl", "bl") else f"W-w-{mx}"
         y = f"{my}" if logo.where in ("tl", "tr") else f"H-h-{my}"
@@ -507,7 +507,7 @@ def _picture(g: _Graph, job: Job, p: Plan, video: str, textfile: str = "", srt: 
             if not lst:
                 continue
             hl, o = g.label("hl"), g.label("ho")
-            g.add(f"movie=filename={edits.esc(edits.safe_file(lst))}:f=concat:format_opts='safe=0',format=rgba{hl}")
+            g.add(f"movie=filename={edits.esc(lst)}:f=concat:format_opts='safe=0',format=rgba{hl}")
             g.add(f"{pic}{hl}overlay={x}:{y}:format=auto:eof_action=repeat{o}")
             pic = o
     if job.edit.fade_picture and job.preset != "gif":

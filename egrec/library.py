@@ -226,11 +226,8 @@ def write_meta(path: str, **values) -> bool:
             meta.pop(k, None)
         else:
             meta[k] = v
-    tmp = path + ".json.tmp"
     try:
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(meta, f, indent=1)
-        os.replace(tmp, path + ".json")
+        paths.save_text(path + ".json", json.dumps(meta, indent=1))
         return True
     except OSError:
         return False
@@ -328,27 +325,26 @@ class Library(QObject):
         return paths.data_dir() / "stars.json"
 
     def _load_stars(self) -> set[str]:
+        got = paths.load_json(self._stars_path(), [])
+        return {str(p) for p in got} if isinstance(got, list) else set()
+
+    def _write_stars(self):
+        # kept safe from a crash or a power cut: lost stars would let the storage limit take those clips
         try:
-            return set(json.loads(self._stars_path().read_text(encoding="utf-8")))
-        except (OSError, ValueError):
-            return set()
+            paths.save_text(self._stars_path(), json.dumps(sorted(self.stars)), keep=True)
+        except OSError:
+            pass
 
     def set_star(self, path: str, on: bool):
         (self.stars.add if on else self.stars.discard)(os.path.normcase(path))
-        try:
-            self._stars_path().write_text(json.dumps(sorted(self.stars)), encoding="utf-8")
-        except OSError:
-            pass
+        self._write_stars()
         if path in self.items:
             self.items[path].starred = on
         self.changed.emit()
 
     def save_stars(self):
         """The stars as they are now (several changed at once: a backup restored), kept and shown."""
-        try:
-            self._stars_path().write_text(json.dumps(sorted(self.stars)), encoding="utf-8")
-        except OSError:
-            pass
+        self._write_stars()
         for p, it in self.items.items():
             it.starred = os.path.normcase(p) in self.stars
         self.changed.emit()
@@ -359,7 +355,7 @@ class Library(QObject):
 
     def _load_collections(self) -> dict[str, list[str]]:
         try:
-            data = json.loads(self._colls_path().read_text(encoding="utf-8"))
+            data = paths.load_json(self._colls_path(), {})
             return {str(c["name"]): [str(x) for x in c.get("files", [])] for c in data.get("collections", [])
                     if isinstance(c, dict) and str(c.get("name", "")).strip()}
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
@@ -367,10 +363,8 @@ class Library(QObject):
 
     def _save_collections(self):
         data = {"collections": [{"name": n, "files": f} for n, f in self.colls.items()]}
-        tmp = self._colls_path().with_suffix(".tmp")
         try:
-            tmp.write_text(json.dumps(data, indent=1), encoding="utf-8")
-            os.replace(tmp, self._colls_path())
+            paths.save_text(self._colls_path(), json.dumps(data, indent=1), keep=True)
         except OSError:
             pass
         self.changed.emit()

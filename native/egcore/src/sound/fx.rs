@@ -254,7 +254,7 @@ struct NoiseState {
     prev_gain: [f64; NS_B],
     prev_post: [f64; NS_B],
     fill: usize, // samples in since the last window
-    frames: i32, // windows done (the C's long: 32 bits on Windows)
+    frames: i32, // windows done (the C's long: 32 bits on Windows; held at its top, where the C wrapped)
 }
 
 /// A new noise state, all zero; None without the memory for it (the filter then lets sound through, as in the C).
@@ -292,7 +292,7 @@ fn ns_window(s: &mut NoiseState, ch: usize, floor_gain: f64, t: &Tables) {
         }
         pw[k] = p / ch as f64 + 1e-20;
     }
-    s.frames = s.frames.wrapping_add(1);
+    s.frames = s.frames.saturating_add(1); // wrapped, it would start learning the noise again, ~250 days in
     let frames = s.frames;
     for k in 0..NS_B {
         let n = &mut s.noise[k];

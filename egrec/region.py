@@ -42,7 +42,9 @@ class _Veil(QWidget):
         self.setGeometry(screen.geometry())
         self.dpr = screen.devicePixelRatio()
         g = screen.geometry()
-        self.origin = QPoint(round(g.x() * self.dpr), round(g.y() * self.dpr))     # its top left in Windows' pixels
+        # its top left in Windows' pixels: Qt keeps each screen's corner as Windows has it and scales its size
+        # from there (a screen at 150 % right of one 1920 wide starts at 1920 in both)
+        self.origin = QPoint(g.x(), g.y())
         self.sel = QRectF()
         if current is not None and current.isValid():
             local = QRectF((current.x() - self.origin.x()) / self.dpr, (current.y() - self.origin.y()) / self.dpr,

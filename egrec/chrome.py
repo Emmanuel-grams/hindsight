@@ -21,7 +21,7 @@ import sys
 from ctypes import wintypes
 
 from PySide6.QtCore import QEvent, QObject, QPoint, QRectF, QSize, Qt, QTimer
-from PySide6.QtGui import QColor, QPainter
+from PySide6.QtGui import QColor, QGuiApplication, QPainter
 from PySide6.QtWidgets import QAbstractButton, QWidget
 from shiboken6 import isValid
 
@@ -367,8 +367,13 @@ class Chrome(QObject):
         wp = WINDOWPLACEMENT(length=ctypes.sizeof(WINDOWPLACEMENT))
         if not _u.GetWindowPlacement(self._hwnd, ctypes.byref(wp)):
             return
-        g, r = self._normal, self.w.devicePixelRatioF()
-        x, y, w, h = round(g.x() * r), round(g.y() * r), round(g.width() * r), round(g.height() * r)
+        # to Windows' pixels: by the scale of the screen it was on, about that screen's top left (which Qt keeps as
+        # Windows has it)
+        g = self._normal
+        scr = QGuiApplication.screenAt(g.center()) or self.w.screen()
+        o, r = scr.geometry().topLeft(), scr.devicePixelRatio()
+        x, y = round(o.x() + (g.x() - o.x()) * r), round(o.y() + (g.y() - o.y()) * r)
+        w, h = round(g.width() * r), round(g.height() * r)
         info = MONITORINFO(size=ctypes.sizeof(MONITORINFO))
         dx = dy = 0
         if _u.GetMonitorInfoW(_u.MonitorFromRect(ctypes.byref(wintypes.RECT(x, y, x + w, y + h)), 2), ctypes.byref(info)):

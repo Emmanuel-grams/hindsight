@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import os
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
@@ -224,16 +223,11 @@ class Settings(QObject):
         super().__init__()
         self.path = paths.data_dir() / "settings.json"
         self.values = dict(DEFAULTS)
-        stored = {}
-        try:
-            with open(self.path, encoding="utf-8") as f:
-                stored = json.load(f)
-            if isinstance(stored, dict):
-                self.values.update({k: v for k, v in stored.items() if k in DEFAULTS})
-            else:
-                stored = {}
-        except (OSError, ValueError):
-            pass
+        stored = paths.load_json(self.path, {})       # the one before (.bak) if this one was damaged
+        if isinstance(stored, dict):
+            self.values.update({k: v for k, v in stored.items() if k in DEFAULTS})
+        else:
+            stored = {}
         if stored and "system_muted" not in stored and self.values.get("system_audio") is False:
             # the Capture page's PC sound switch is a mute button now: switched off there, it's muted (the same silence,
             # and turning it back on no longer starts capture again). The microphone's stays as it was: muted, it
@@ -276,11 +270,8 @@ class Settings(QObject):
         self.changed.emit(key)
 
     def save(self):
-        tmp = str(self.path) + ".tmp"
         try:
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(self.values, f, indent=1)
-            os.replace(tmp, self.path)
+            paths.save_text(self.path, json.dumps(self.values, indent=1), keep=True)
         except OSError:
             pass
 

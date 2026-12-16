@@ -1827,5 +1827,9 @@
  "D-pad up": "Direcional: cima",
  "D-pad down": "Direcional: baixo",
  "D-pad left": "Direcional: esquerda",
- "D-pad right": "Direcional: direita"
+ "D-pad right": "Direcional: direita",
+ "Windows took the screen away for a moment (a permission prompt, the lock screen or sleep), so the recording goes on as part {part}.": "O Windows tirou a tela por um momento (um pedido de permissão, a tela de bloqueio ou a suspensão), então a gravação continua como parte {part}.",
+ "FFmpeg stopped responding.": "O FFmpeg parou de responder.",
+ "Keys and clicks can't be shown while {program} is in front: it runs as administrator, and Windows keeps its keys and clicks from programs that don't. Run Hindsight as administrator to show them.": "As teclas e os cliques não podem ser mostrados enquanto {program} estiver na frente: ele é executado como administrador, e o Windows esconde suas teclas e cliques de programas que não são. Execute o Hindsight como administrador para mostrá-los.",
+ "that program": "esse programa"
 }

@@ -4,10 +4,8 @@ loudness online videos use, zoom, colour, text and captions. Saving (exporter) a
 mixes the tracks with the same filters) both build from here, so what's heard is what's saved."""
 from __future__ import annotations
 
-import hashlib
 import json
 import os
-import shutil
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -199,20 +197,10 @@ def captions_srt(edit: Edit, parts: list[tuple[float, float]], speed: float = 1.
 # ---------------------------------------------------------------- files named inside filters
 
 def esc(path: str) -> str:
-    """A file as a value inside an FFmpeg filter graph (C\\:/Users/…, quoted)."""
-    return "'" + str(path).replace("\\", "/").replace(":", r"\:") + "'"
-
-
-def safe_file(path: str) -> str:
-    """A file a filter can name: as it is, or a copy in the cache when its name has a quote or a bracket."""
-    if not any(c in str(path) for c in "'[];,"):
-        return str(path)
-    d = paths.cache_dir() / "filterfiles"
-    d.mkdir(parents=True, exist_ok=True)
-    out = d / (hashlib.sha1(str(path).encode()).hexdigest()[:16] + Path(path).suffix)
-    if not out.exists():
-        shutil.copyfile(path, out)
-    return str(out)
+    """A file as a value inside an FFmpeg filter graph, any name at all (C\\:/Users/O\\'Brien/…, quoted). A graph is
+    read twice: the graph's level takes the quotes away, the filter's then reads \\: and \\' as a colon and a quote.
+    Inside quotes nothing can be escaped, so a quote closes them, is given as \\' and they open again."""
+    return "'" + str(path).replace("\\", "/").replace(":", r"\:").replace("'", r"\'\''") + "'"
 
 
 def model_file() -> str:
@@ -243,7 +231,7 @@ def clean_filters(keys: list[str], gate: float | None = None) -> list[str]:
     if "rumble" in ks:
         f.append("highpass=f=80")
     if "strong" in ks and os.path.exists(model_file()):
-        f.append(f"arnndn=m={esc(safe_file(model_file()))}")
+        f.append(f"arnndn=m={esc(model_file())}")
     elif "light" in ks or "strong" in ks:
         f.append("afftdn=nf=-40:tn=1")
     if "gate" in ks:
@@ -557,7 +545,7 @@ def picture_chain(edit: Edit, w: int, h: int, fps: float = 60.0, length: float =
         f.append(f"eq=brightness={edit.bright / 100 * 0.25:.3f}:contrast={1 + edit.contrast / 200:.3f}"
                  f":saturation={max(0.0, 1 + edit.sat / 100):.3f}")
     if edit.lut and os.path.exists(edit.lut):
-        f.append(f"lut3d=file={esc(safe_file(edit.lut))}")
+        f.append(f"lut3d=file={esc(edit.lut)}")
     if edit.sharpen:
         f.append("unsharp=5:5:0.6:5:5:0")
     return f

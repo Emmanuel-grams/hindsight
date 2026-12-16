@@ -45,6 +45,9 @@ RESTARTS = ("source", "region", "monitor", "window_title", "fps", "resolution", 
             "webcam_shape", "webcam_border", "webcam_x", "webcam_y", "webcam_key", "webcam_wall_at", "card_device",
             "card_mode", "card_sound", "card_audio")
 BEHIND = 1.5                  # seconds the encoder may fall behind the screen before it's said (frames are being lost)
+LOG_CAP = 4 << 20             # bytes a capture's log (ffmpeg.log, feeds.log) grows to; past it, it's kept as .1.log
+STALL = 20.0                  # seconds without a new frame from a screen grab that always makes them: FFmpeg is stuck
+QUIET = 30.0                  # seconds without FFmpeg's progress (it says it every second): FFmpeg is stuck
 # never counted as games when they fill the screen (Settings › Instant replay › Only while you play adds to these)
 NOT_GAMES = {"chrome.exe", "msedge.exe", "firefox.exe", "opera.exe", "opera_gx.exe", "brave.exe", "vivaldi.exe",
              "vlc.exe", "mpv.exe", "mpc-hc64.exe", "mpc-be64.exe", "potplayermini64.exe", "wmplayer.exe", "video.ui.exe",
@@ -132,7 +135,23 @@ _k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, c
                              wintypes.HANDLE]
 _k32.CreateFileW.restype = wintypes.HANDLE
 _k32.GetDiskFreeSpaceExW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_ulonglong), ctypes.c_void_p, ctypes.c_void_p]
+_k32.QueryUnbiasedInterruptTime.argtypes = [ctypes.POINTER(ctypes.c_ulonglong)]
 INVALID = wintypes.HANDLE(-1).value
+# FFmpeg's screen grab (vsrc_ddagrab.c) lost the screen, which Desktop Duplication can't get back: the secure desktop
+# came and went, a game changed the display mode, the screen's size or rotation changed, the graphics driver started
+# again; or it started while the secure desktop was shown. ("Selected output not supported", a screen on another
+# graphics card, isn't one: that one stays.)
+SCREEN_LOST = ("acquirenextframe failed", "releaseframe failed", "output parameters changed",
+               "desktop duplication access denied")
+
+
+def asleep_so_far() -> float:
+    """Seconds this PC has been asleep or hibernated since it started, give or take a constant: the performance
+    counter (time.perf_counter, which every time of a capture is in) counts that time, the unbiased interrupt time
+    doesn't. Two readings apart say how long it slept between them, and a busy or stalled process doesn't change it."""
+    t = ctypes.c_ulonglong(0)
+    _k32.QueryUnbiasedInterruptTime(ctypes.byref(t))
+    return time.perf_counter() - t.value / 1e7
 
 
 def free_space(folder: Path) -> int:
@@ -350,12 +369,47 @@ def unique(path: Path, taken=()) -> Path:
 
 # ---------------------------------------------------------------- named pipes
 
+class _Log:
+    """A capture's log, which runs as long as instant replay does (days, maybe): written a second's lines at a time,
+    not opened for every line (a warning FFmpeg repeats every frame would otherwise be 60 opens and virus scans a
+    second), and never past LOG_CAP: then it's kept as <name>.1.log, replacing the one before, and starts again. Shut
+    between writes, so the session's folder can always be taken away. One thread writes each."""
+
+    def __init__(self, path: Path):
+        self.path, self.lines, self.last, self.size = path, [], 0.0, -1
+
+    def add(self, text: str):
+        self.lines.append(text)
+        now = time.monotonic()
+        if now - self.last >= 1.0 or len(self.lines) >= 200:
+            self.last = now
+            self.flush()
+
+    def flush(self):
+        if not self.lines:
+            return
+        text, self.lines = "".join(self.lines), []
+        try:
+            if self.size < 0:
+                self.size = self.path.stat().st_size if self.path.exists() else 0
+            if self.size > LOG_CAP:
+                os.replace(self.path, self.path.with_name(self.path.stem + ".1.log"))
+                self.size = 0
+            with open(self.path, "a", encoding="utf-8") as f:
+                f.write(text)
+            self.size += len(text)
+        except OSError:
+            pass
+
+
 class Pipe:
     """The server end of \\\\.\\pipe\\<name>: FFmpeg opens it as a file and reads raw samples from it."""
 
     def __init__(self, name: str):
         self.name = "\\\\.\\pipe\\" + name
-        self.h = _k32.CreateNamedPipeW(self.name, 0x2, 0, 1, 1 << 20, 1 << 20, 0, None)   # outbound, byte, wait
+        # outbound, and made here first (no other program got the name before); bytes, waiting; and only for this PC:
+        # Windows would otherwise let another computer on the network open a named pipe
+        self.h = _k32.CreateNamedPipeW(self.name, 0x2 | 0x00080000, 0x8, 1, 1 << 20, 1 << 20, 0, None)
         if self.h in (None, INVALID):
             raise OSError(ctypes.get_last_error(), "CreateNamedPipe failed")
         self.connected = False
@@ -1088,6 +1142,7 @@ class Session:
     list_pos: int = 0
     markers: list = field(default_factory=list)
     stderr: collections.deque = field(default_factory=lambda: collections.deque(maxlen=60))
+    feeds_log: object = None                # _Log of how the sound feeds keep time (made at the first line)
     source_name: str = ""
     encoder: str = ""
     size: tuple[int, int] = (0, 0)
@@ -1116,6 +1171,10 @@ class Session:
     person: object = None                   # the camera's person model (personkey.PersonKey), or None
     backlog: str = ""                       # list lines whose piece isn't in memory yet
     found: dict | None = None               # recovered after a crash: the programs heard in each program's track
+    slept_at: float | None = None           # the PC slept then (session time): what FFmpeg made after it is left out
+    steady: bool = False                    # its picture always comes (Desktop Duplication, a constant frame rate)
+    moved_at: float = 0.0                   # when the frames written last went up
+    stalled: bool = False                   # stopped by Hindsight: it had stopped working without ending
 
     def now(self) -> float:
         return time.perf_counter() - self.t0_qpc
@@ -1174,6 +1233,11 @@ class Engine(QObject):
         self._rec_mark: Path | None = None
         self._rec_wall = 0.0
         self._restart_tries = 0
+        # Windows took the screen away (the secure desktop, sleep): capture waits for it, then starts again by itself
+        self._screen_wait: dict | None = None   # {"replay": instant replay was on, "rec": the recording to go on, "ready"}
+        self._screen_timer = QTimer(self, interval=500, timeout=self._screen_check)
+        self._screen_lost: list[float] = []     # when the screen grab lost the screen while it was there (limited)
+        self._tick_at: tuple | None = None      # the last tick's (perf_counter, asleep_so_far()): sleep is noticed
         self._apply_later = False
         self.paused = False
         self._pauses: list[list] = []           # a recording's pauses: [from, to or None], in the session's time
@@ -2266,6 +2330,12 @@ class Engine(QObject):
                     out_pattern = server.pattern
                     server.start()
         sess.sound = sound
+        # Desktop Duplication at a constant rate makes every frame, the screen changing or not (its dup_frames): no new
+        # frames for a while means FFmpeg is stuck (_stalled). Not a window (no frames while it's minimized), a capture
+        # card or a variable rate.
+        every = [*plan.graph, *plan.parts]
+        sess.steady = (not s["vfr"] and any("ddagrab=" in g for g in every)
+                       and not any("gfxcapture=" in g for g in every))
         sess.form = (codec, sess.encoder, tuple(plan.size), fps, tuple(titles), quality, bool(s["vfr"]), plan.frames,
                      piece_ext, str(adv.bframes), bool(s["audio_lossless"]))
         # FFmpeg's progress, every second, for the frames written (a warning when the encoder can't keep up)
@@ -2324,17 +2394,16 @@ class Engine(QObject):
         return True
 
     def _read_errors(self, sess: Session):
-        log = sess.folder / "ffmpeg.log"
-        for line in iter(sess.proc.stderr.readline, b""):
-            text = line.decode("utf-8", "replace").rstrip()
-            if not text.strip() or text.startswith(("Enter command:", "Command reply")):
-                continue                    # the screen selector being switched (see _follow_screen)
-            sess.stderr.append(text)
-            try:
-                with open(log, "a", encoding="utf-8") as f:
-                    f.write(f"{time.perf_counter() - sess.t0_qpc:9.3f}  {text}\n")
-            except OSError:
-                pass
+        log = _Log(sess.folder / "ffmpeg.log")
+        try:
+            for line in iter(sess.proc.stderr.readline, b""):
+                text = line.decode("utf-8", "replace").rstrip()
+                if not text.strip() or text.startswith(("Enter command:", "Command reply")):
+                    continue                    # the screen selector being switched (see _follow_screen)
+                sess.stderr.append(text)
+                log.add(f"{time.perf_counter() - sess.t0_qpc:9.3f}  {text}\n")
+        finally:
+            log.flush()
 
     @staticmethod
     def _read_progress(sess: Session):
@@ -2342,10 +2411,30 @@ class Engine(QObject):
         for line in iter(sess.proc.stdout.readline, b""):
             if line.startswith(b"frame="):
                 try:
-                    sess.frames = int(line[6:].strip() or 0)
-                    sess.frames_at = time.perf_counter()
+                    n, now = int(line[6:].strip() or 0), time.perf_counter()
+                    if n != sess.frames:
+                        sess.moved_at = now
+                    sess.frames, sess.frames_at = n, now
                 except ValueError:
                     pass
+
+    def _stalled(self, sess: Session) -> bool:
+        """FFmpeg that stopped working without ending: it said nothing for QUIET seconds, or its screen grab, which
+        always makes frames, made none for STALL seconds (an encoder stuck in the graphics driver, as AMD's has been
+        seen to after hours of recording; a camera unplugged, which the picture waits for). Instant replay would go on
+        looking fine while nothing new went into it, and a clip would be of minutes before. It's stopped, and started
+        again as after any other stop."""
+        now = time.perf_counter()
+        quiet = now - max(sess.frames_at, sess.t0_qpc)
+        stuck = sess.steady and sess.frames > 0 and now - sess.moved_at >= STALL
+        if quiet < QUIET and not stuck:
+            return False
+        sess.stalled = True
+        crashlog.write(f"FFmpeg stopped working ({'no new frames' if stuck else 'no progress'} for "
+                       f"{now - (sess.moved_at if stuck else max(sess.frames_at, sess.t0_qpc)):.0f} s, "
+                       f"{sess.frames} frames): stopped")
+        sess.proc.kill()
+        return True
 
     def _check_frames(self, sess: Session):
         """Whether the encoder keeps up: frames written against the frame rate (a constant one; a variable one makes a
@@ -2416,11 +2505,9 @@ class Engine(QObject):
         t = time.perf_counter() - sess.t0_qpc
         parts = [f"{f.key}: written {f.pos / f.rate:.3f} s, silence put in {f.padded / f.rate:.3f} s, "
                  f"dropped {f.dropped / f.rate:.3f} s, gaps {f.gaps}, cuts {f.cuts}" for f in sess.feeds]
-        try:
-            with open(sess.folder / "feeds.log", "a", encoding="utf-8") as fh:
-                fh.write(f"{t:9.3f}  " + " | ".join(parts) + "\n")
-        except OSError:
-            pass
+        if sess.feeds_log is None:
+            sess.feeds_log = _Log(sess.folder / "feeds.log")
+        sess.feeds_log.add(f"{t:9.3f}  " + " | ".join(parts) + "\n")
 
     def _stop_session(self, then=None):
         """Ends FFmpeg (it finishes the last piece) on a worker thread; then(session) runs on the GUI thread after."""
@@ -2585,12 +2672,26 @@ class Engine(QObject):
         sess = self.session
         if sess is None:
             return
+        now, asleep = time.perf_counter(), asleep_so_far()
+        last, self._tick_at = self._tick_at, (now, asleep)
+        if (last and last[0] >= sess.t0_qpc and sess.slept_at is None and asleep - last[1] > 1.0
+                and now - last[0] - (asleep - last[1]) < 5.0):
+            # The PC slept, and the clock every capture keeps time by went on (it counts sleep). FFmpeg would fill
+            # the time asleep with its last picture, as fast as it can, and the sound with silence: hours of it, a
+            # busy processor and drive after waking. It's stopped at once; what it made after the last look before
+            # the sleep is left out (_crashed), and capture starts again once the desktop is back (_screen_check).
+            sess.slept_at = last[0] - sess.t0_qpc
+            crashlog.write(f"The PC slept for {asleep - last[1]:.0f} s: capture stops, and starts again after it")
+            sess.proc.kill()
+            return
         if sess.proc.poll() is not None:
             self._crashed(sess)
             return
         self._read_list(sess)
         sess.ticks += 1
         if sess.ticks % 4 == 0:
+            if self._stalled(sess):
+                return                                  # _crashed at the next tick
             self._check_frames(sess)
             if self.mem:
                 self._mem_trim(sess)
@@ -2692,8 +2793,12 @@ class Engine(QObject):
 
     def _crashed(self, sess: Session):
         err = "\n".join(list(sess.stderr)[-6:]) or tr("FFmpeg stopped.")
+        if sess.stalled:
+            err = "\n".join([*list(sess.stderr)[-5:], tr("FFmpeg stopped responding.")])
         quick = time.monotonic() - sess.started < 5
         was_recording = self.recording
+        gone = self._screen_gone(sess, err)
+        carry = None                                    # a recording that goes on after the screen is back
         crashlog.write(f"FFmpeg stopped after {time.monotonic() - sess.started:.0f} s "
                        f"({'recording' if was_recording else 'instant replay'}, {sess.source_name}, {sess.encoder}):\n"
                        + "\n".join("    " + line for line in err.splitlines()))
@@ -2708,11 +2813,20 @@ class Engine(QObject):
         if sess.server is not None:
             sess.server.stop()
         self._read_list(sess)
+        if sess.slept_at is not None:
+            # after the sleep, FFmpeg made the last picture over and over (and the piece it was in has some of it)
+            sess.segments = [g for g in sess.segments if g.end <= sess.slept_at]
         if was_recording:
             self.recording = False
             end = sess.segments[-1].end if sess.segments else 0
             if self.paused:
                 self._pauses[-1][1] = end
+            if gone:
+                part = max(0.0, end - self._rec_from) - sum(max(0.0, b - a) for a, b in self._pauses)
+                carry = {"sound_only": self.rec_sound_only, "part": self.rec_part, "before": self._rec_before + part,
+                         "game": tuple(self._rec_game), "wall": self._rec_wall, "paused": self.paused,
+                         "started": self.record_started, "stop_at": self.timer_stop_at}
+                self.timer_stop_at = 0.0
             self.paused = False
             mark, self._rec_mark = self._rec_mark, None
             self._save_recording(sess, self._rec_from, end, [tuple(p) for p in self._pauses], self.rec_sound_only,
@@ -2723,6 +2837,10 @@ class Engine(QObject):
         else:
             self._remove_folder(sess.folder)
         detail = err.splitlines()[-1] if err else ""
+        if gone and (self.replay_active or carry):
+            self._wait_for_screen(carry)
+            self.stateChanged.emit()
+            return
         if sess.timer and quick and ("frei0r" in err or "egtimer" in err):
             self._no_timer = True               # record without the fine timer rather than not at all
             if self.replay_active:
@@ -2773,6 +2891,60 @@ class Engine(QObject):
             self._stop_if_idle()
             self.notice.emit(tr("Capture stopped: {detail}", detail=detail), "bad", "")
         self.stateChanged.emit()
+
+    # ---------------------------------------------------------------- the screen taken away, and given back
+    def _screen_gone(self, sess: Session, err: str) -> bool:
+        """Whether FFmpeg stopped because Windows took the screen away: the PC slept, the secure desktop is shown (a
+        permission prompt, the lock or sign-in screen, Ctrl+Alt+Del: nothing can capture it), or the screen grab lost
+        the screen and can't get it back (SCREEN_LOST). Then capture waits for it and starts again without counting
+        as a failure. While the screen is there, at most 5 such losses in 2 minutes: one that keeps happening is a
+        failure after all."""
+        if sess.slept_at is not None or not sources.desktop_ready():
+            return True
+        e = err.lower()
+        if not any(k in e for k in SCREEN_LOST):
+            return False
+        now = time.monotonic()
+        self._screen_lost = [t for t in self._screen_lost if now - t < 120] + [now]
+        return len(self._screen_lost) <= 5
+
+    def _wait_for_screen(self, rec: dict | None):
+        """Capture waits for the desktop (_screen_check). Instant replay shows as starting meanwhile, keeps what it
+        had and a clip asked for waits for it; a recording was saved to here, and goes on in its next part."""
+        replay = self.replay_active
+        self.replay_active = False
+        self.replay_starting = replay
+        self._screen_wait = {"replay": replay, "rec": rec, "ready": 0}
+        crashlog.write("Windows took the screen away: capture starts again once it's back"
+                       + (" (and the recording goes on)" if rec else ""))
+        self._screen_timer.start()
+
+    def _screen_check(self):
+        """Twice a second while capture waits for the screen: a second after the desktop is back, capture starts again,
+        and the recording goes on in its next part."""
+        w = self._screen_wait
+        if w is not None and w["rec"] and (self.recording or (w["rec"]["stop_at"] and
+                                                             time.monotonic() >= w["rec"]["stop_at"])):
+            w["rec"] = None                     # another recording was started meanwhile, or its timer ran out
+        replay = w is not None and w["replay"] and self.replay_starting and not self.replay_active
+        if w is None or not (replay or w["rec"]):
+            self._screen_wait = None            # instant replay was turned off meanwhile
+            self._screen_timer.stop()
+            return
+        if self.session is None:
+            if not sources.desktop_ready():
+                w["ready"] = 0
+                return
+            w["ready"] += 1
+            if w["ready"] < 2:                  # Desktop Duplication may not have the screen yet just as it's back
+                return
+        self._screen_wait = None
+        self._screen_timer.stop()
+        if replay:
+            self.replay_starting = False
+            self.start_replay()
+        if w["rec"] and not self.recording:
+            self.start_recording(carry=w["rec"])
 
     # ---------------------------------------------------------------- instant replay
     def start_replay(self):
@@ -3067,10 +3239,13 @@ class Engine(QObject):
         return args + [str(out)]
 
     # ---------------------------------------------------------------- recording
-    def start_recording(self, sound_only: bool = False):
-        """sound_only: kept as a sound file (M4A, or MKA with lossless sound), every track as recorded."""
+    def start_recording(self, sound_only: bool = False, carry: dict | None = None):
+        """sound_only: kept as a sound file (M4A, or MKA with lossless sound), every track as recorded. carry: a
+        recording that stopped when Windows took the screen away (_crashed), going on in its next part."""
         if self.recording or self.stopping:
             return
+        if carry:
+            sound_only = carry["sound_only"]
         if sound_only and not any(_source_on(self.s, k) for k in SOURCES):
             self.notice.emit(tr("There's no sound to record: PC sound and the microphone are off. Turn one on in "
                              "Settings › Sound."), "warn", "")
@@ -3079,15 +3254,16 @@ class Engine(QObject):
             return
         sess = self.session
         self.rec_sound_only = sound_only
-        self.rec_part = 1
-        self._rec_before = 0.0                  # the parts saved already (Settings › Recording in parts)
+        self.rec_part = carry["part"] + 1 if carry else 1
+        self._rec_before = carry["before"] if carry else 0.0      # the parts saved already (Settings › Recording in parts)
         self.recording = True
-        self.paused = False
-        self._pauses = []
-        self.record_started = time.monotonic()
         self._rec_from = max(0.0, sess.now() - 0.2)
-        self._rec_game = self.game_now()        # the game it's of, as it starts (it may close before it's saved)
-        self._rec_wall = time.time()
+        self.paused = bool(carry and carry["paused"])
+        self._pauses = [[self._rec_from, None]] if self.paused else []
+        self.record_started = carry["started"] if carry else time.monotonic()
+        # the game it's of, as it starts (it may close before it's saved)
+        self._rec_game = tuple(carry["game"]) if carry else self.game_now()
+        self._rec_wall = carry["wall"] if carry else time.time()
         self._rec_mark = sess.folder / f"recording-{int(self._rec_wall * 1000)}-1.json"
         if sess.server is not None:
             # instant replay in memory: a recording goes on the disk as it's made (in memory, a long one would lose
@@ -3095,7 +3271,13 @@ class Engine(QObject):
             sess.server.to_disk = True
             self._spill(sess)
         self._rec_note()
-        self.notice.emit(tr("Recording sound only") if sound_only else tr("Recording"), "info", "")
+        if carry:
+            self.timer_stop_at = carry["stop_at"]
+            self._rec_timer_update()
+            self.notice.emit(tr("Windows took the screen away for a moment (a permission prompt, the lock screen or "
+                                "sleep), so the recording goes on as part {part}.", part=self.rec_part), "info", "")
+        else:
+            self.notice.emit(tr("Recording sound only") if sound_only else tr("Recording"), "info", "")
         self.stateChanged.emit()
 
     def _spill(self, sess: Session, last: int = 0):
@@ -3135,9 +3317,7 @@ class Engine(QObject):
                 "programs": {str(k): [list(n), list(e)] for k, (n, e) in found.items()},
                 "paths": {e: self.hub.paths.get(e, "") for e in exes}}
         try:
-            tmp = path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(data), encoding="utf-8")
-            os.replace(tmp, path)
+            paths.save_text(path, json.dumps(data))     # forced to the disk: it's what a power cut leaves to recover
         except OSError:
             pass
 

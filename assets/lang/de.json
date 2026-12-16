@@ -1827,5 +1827,9 @@
  "D-pad up": "Steuerkreuz oben",
  "D-pad down": "Steuerkreuz unten",
  "D-pad left": "Steuerkreuz links",
- "D-pad right": "Steuerkreuz rechts"
+ "D-pad right": "Steuerkreuz rechts",
+ "Windows took the screen away for a moment (a permission prompt, the lock screen or sleep), so the recording goes on as part {part}.": "Windows hat den Bildschirm kurz weggenommen (eine Berechtigungsabfrage, der Sperrbildschirm oder der Energiesparmodus), daher läuft die Aufnahme als Teil {part} weiter.",
+ "FFmpeg stopped responding.": "FFmpeg reagiert nicht mehr.",
+ "Keys and clicks can't be shown while {program} is in front: it runs as administrator, and Windows keeps its keys and clicks from programs that don't. Run Hindsight as administrator to show them.": "Tasten und Klicks können nicht angezeigt werden, solange {program} im Vordergrund ist: Es läuft als Administrator, und Windows hält seine Tasten und Klicks vor Programmen zurück, die das nicht tun. Führe Hindsight als Administrator aus, um sie anzuzeigen.",
+ "that program": "dieses Programm"
 }

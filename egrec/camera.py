@@ -31,7 +31,8 @@ def take_wall(cam: str, busy: bool = False) -> str:
     try:
         r = subprocess.run([paths.ffmpeg(), "-hide_banner", "-loglevel", "error", "-y", "-f", "dshow", "-rtbufsize", "64M",
                             "-i", f"video={cam}", "-vf", "trim=start_frame=30", "-frames:v", "1", "-update", "1", str(tmp)],
-                           capture_output=True, text=True, timeout=20, creationflags=paths.no_window())
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20,
+                           creationflags=paths.no_window())
     except (OSError, subprocess.TimeoutExpired):
         r = None
     if r is None or r.returncode != 0 or not tmp.is_file():

@@ -177,8 +177,8 @@ class FpsCounter(QObject):
                "-f", "null", "-", "-stats_period", "0.5", "-progress", "pipe:1"]
         try:
             self.proc = children.adopt(subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                                        stderr=subprocess.DEVNULL, text=True,
-                                                        creationflags=subprocess.CREATE_NO_WINDOW))
+                                                        stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
+                                                        errors="replace", creationflags=subprocess.CREATE_NO_WINDOW))
         except OSError:
             self.proc = None
             return

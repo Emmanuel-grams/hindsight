@@ -1222,6 +1222,8 @@ class SettingsPage(QWidget):
             seen = {}
             for w in sources.windows():
                 exe = os.path.basename(w.exe) if w.exe else ""
+                if exe.lower() == "applicationframehost.exe":
+                    continue                    # a Store app not running now (minimized): its frame is every app's
                 if exe and exe.lower() not in chosen and exe.lower() not in {k.lower() for k in seen}:
                     seen[exe] = w.icon
             for exe in sorted(seen, key=str.lower):

@@ -8,6 +8,7 @@ never held up), only while capture runs and one of them is on."""
 from __future__ import annotations
 
 import ctypes
+import os
 import time
 from ctypes import wintypes
 
@@ -16,7 +17,8 @@ from PySide6.QtGui import QColor, QFontMetrics, QGuiApplication, QPainter, QPen
 from PySide6.QtWidgets import QWidget
 
 from . import eg_theme as theme
-from . import hotkeys
+from . import hotkeys, sources
+from .i18n import tr
 
 _u = ctypes.windll.user32
 _u.GetAsyncKeyState.argtypes = [ctypes.c_int]
@@ -140,6 +142,7 @@ class ClicksAndKeys(QObject):
         self._typing = False                    # the last entry is letters typed in a row
         self._last_key = 0.0
         self._tick = 0
+        self._fg = 0                            # the window in front, as last looked at (twice a second)
         self._vks = [vk for vk in list(hotkeys._KEYS) + list(hotkeys._OEM) if vk not in hotkeys.MODIFIER_KEYS]
         self._timer = QTimer(self, interval=16, timeout=self._poll)
         self._timer.setTimerType(Qt.TimerType.PreciseTimer)
@@ -165,6 +168,8 @@ class ClicksAndKeys(QObject):
     # ---------------------------------------------------------------- reading the input
     def _poll(self):
         self._tick += 1
+        if self._tick % 30 == 0:
+            self._look_in_front()
         if self.s["show_clicks"]:
             for vk, which in BUTTONS.items():
                 down = bool(_u.GetAsyncKeyState(vk) & 0x8000)
@@ -189,6 +194,21 @@ class ClicksAndKeys(QObject):
             self.keys.hide()
             self._entries.clear()
             self._typing = False
+
+    def _look_in_front(self):
+        """A program in front that runs as administrator: Windows doesn't let Hindsight read the keys and clicks
+        pressed in it (unless Hindsight runs as administrator too), so none would be shown. Said once a run for each."""
+        fg = sources.foreground_hwnd()
+        if fg == self._fg:
+            return
+        self._fg = fg
+        if fg and sources.above_us(fg):
+            name = os.path.splitext(os.path.basename(sources.exe_of(fg)))[0]
+            self.engine._tell_once(
+                "above:" + name.lower(),
+                tr("Keys and clicks can't be shown while {program} is in front: it runs as administrator, and Windows "
+                   "keeps its keys and clicks from programs that don't. Run Hindsight as administrator to show them.",
+                   program=name or tr("that program")), "info")
 
     def _click(self, which: str):
         pt = wintypes.POINT()
@@ -252,10 +272,11 @@ class ClicksAndKeys(QObject):
 
 
 def _to_qt(x: int, y: int) -> QPoint:
-    """Windows' pixels to Qt's (each screen has its own scale)."""
+    """Windows' pixels to Qt's. Each screen has its own scale, about its top left corner, which Qt keeps in Windows'
+    pixels."""
     for scr in QGuiApplication.screens():
         g, r = scr.geometry(), scr.devicePixelRatio()
-        ox, oy = round(g.x() * r), round(g.y() * r)
+        ox, oy = g.x(), g.y()
         if ox <= x < ox + round(g.width() * r) and oy <= y < oy + round(g.height() * r):
             return QPoint(g.x() + round((x - ox) / r), g.y() + round((y - oy) / r))
     return QPoint(x, y)

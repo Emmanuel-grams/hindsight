@@ -1322,7 +1322,7 @@ class EditorExtras:
         self.view.set_colour(e.bright, e.contrast, e.sat)
         f = []
         if e.lut:
-            f.append(f"lut3d=file={edits.esc(edits.safe_file(e.lut))}")
+            f.append(f"lut3d=file={edits.esc(e.lut)}")
         if e.sharpen:
             f.append("unsharp=5:5:0.6:5:5:0")
         hidden = edits.hide_graph(e.hide, it.width, it.height) if pic and it.width else ""
