@@ -22,6 +22,7 @@ OLD_INSTANCE = "EG-Recorder-" + os.environ.get("USERNAME", "user")     # a copy 
 # that's running (or in a new one in the tray): Hindsight.exe --save-clip
 COMMANDS = {"--save-clip": "save", "--save-30": "save_30", "--save-120": "save_120", "--record": "record",
             "--record-sound": "record_sound", "--replay": "replay", "--marker": "marker", "--screenshot": "screenshot",
+            "--screenshot-area": "screenshot_area",
             "--pause": "pause", "--mute": "mute", "--panel": "panel", "--fps": "fps", "--pip": "pip"}
 
 
@@ -96,8 +97,15 @@ class Tray(QSystemTrayIcon):
         m.aboutToShow.connect(self._update)
         m.aboutToShow.connect(lambda: theme.round_popup(m))
         self.activated.connect(self._activated)
+        self._clicked = None                    # what a click on the last notification does
+        self.messageClicked.connect(lambda: self._clicked and self._clicked())
         engine.stateChanged.connect(self._update)
         self._update()
+
+    def say(self, text: str, clicked=None, title: str = "", ms: int = 6000):
+        """A notification from the tray icon. clicked: what clicking it does (nothing if None)."""
+        self._clicked = clicked
+        self.showMessage(title or tr("Hindsight"), text, look.app_icon(), ms)
 
     def _update(self):
         e = self.engine

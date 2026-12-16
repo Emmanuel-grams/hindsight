@@ -130,11 +130,13 @@ The game in these pictures, Starfall Circuit, was made up for them.
   keeps only the programs' tracks with a program heard in it, named after it ("Spotify", or "Spotify and Discord" when
   one followed the other). A program that starts playing gets its track as soon as Windows says it opened sound; one
   more than there are places for stays in PC sound. Settings › Sound › Each program on its own track turns this off.
-  Sound and picture share one clock (measured: within a frame).
+  Sound and picture share one clock (measured: within a frame), and each program's track lines up with PC sound to the
+  millisecond: Windows stamps a program's own sound 10 to 20 ms later than the PC's, so Hindsight finds the program
+  in PC sound as it records and puts its track back where it was heard.
 - **Each program's volume in recordings.** Under PC sound on the Capture page, the programs playing sound are listed on
   their own, each with a meter of how loud it is in the recordings, a volume (the slider goes from 0 to 200 %; any
   number can be typed beside it, 350 % or more) and a switch to leave it out; one that isn't listed can be added. What you hear doesn't change. While one is turned up, down or off, PC sound
-  is made of the programs' own sound, mixed in `egcapture.dll`, so Windows' own sounds (notifications) are left out
+  is made of the programs' own sound, mixed in `egcore.dll`, so Windows' own sounds (notifications) are left out
   (measured with Spotify: 200 % gave +6.0 dB, 100 % 0.0 dB, off silence).
 - **Preview and picture in picture.** The Capture page shows what's being captured, live (about 25 ms behind the
   screen at 120 fps; 60 or 30 fps use less), small beside the page or big across it. Pop it out into a small window
@@ -168,8 +170,10 @@ The game in these pictures, Starfall Circuit, was made up for them.
   gaps) or left out, with the Selection, Rolling edit, Slip, Razor, Hand and Zoom tools, `J` `K` `L`, In and Out,
   markers, snapping and undo. The clip's sound is under the timeline, as on the Capture page: PC sound with each program
   in it (Discord apart from the game), and the microphone, each with a meter as the clip plays, a volume from 0 to
-  200 %, a mute button, and a button to hear it alone. Turning a program up, down or off makes
-  PC sound out of the programs' own tracks, as recording does. What you hear is what *What you hear* saves; a part can
+  200 %, a mute button, and headphones that pick it: *All tracks* plays every track that isn't muted, *Selected* only
+  those picked (any of them together; Ctrl+click hears one alone), and a program picked with PC sound isn't heard
+  twice. A file from another program starts as players play it, its first track picked. Turning a program up, down or
+  off makes PC sound out of the programs' own tracks, as recording does. What you hear is what *What you hear* saves; a part can
   also keep every track, one of them, or no sound. Each track can be cleaned up (the voice filters above), moved in
   time, and turned up, down or silent in parts of the clip; music can go under it. Parts can be taken out of the
   middle, and saved as one. The picture can be zoomed in on one part (from a moment, moving there slowly or at once),
@@ -207,7 +211,9 @@ The game in these pictures, Starfall Circuit, was made up for them.
   language is used when it's one of them; a change shows after Hindsight starts again. Key names (`Ctrl`, `Alt`…) and
   controller buttons stay as they're written on them.
 - **Start with Windows.** Settings › Startup and messages: Hindsight starts in the tray when you sign in, and
-  Windows' own switch for it (Task Manager › Startup apps) is turned on with it.
+  Windows' own switch for it (Task Manager › Startup apps) is turned on with it. Closing or minimizing the window with
+  a clip open in the editor stops the clip and goes back to Capture, or to the clips, or leaves it playing (your
+  choice there); its changes are kept.
 - **Your settings in one file.** Settings › About › *Back up…* keeps every setting, key and sound filter, each
   game's settings, your collections and stars, to keep or take to another PC; *Restore* takes what fits that PC.
 
@@ -263,10 +269,14 @@ powershell -ExecutionPolicy Bypass -File setup.ps1
 .venv\Scripts\pythonw.exe run.pyw
 ```
 
-`setup.ps1` makes the Python environment, compiles `bin\egcapture.dll` (the sound layer, `native\egcapture.c`: the
-devices, each program's own sound, and the mix of programs at their own volumes) and
-`bin\egtimer.dll` (Windows' 1 ms timer inside the recording FFmpeg, loaded as a frei0r plugin, `native\egtimer.c`) with
-Zig, and downloads FFmpeg and libmpv into `bin` (each checked against its published SHA-256), whisper.cpp into
+It needs Python 3.10 or newer and Rust (from https://rustup.rs; the `stable-x86_64-pc-windows-gnu` toolchain needs no
+Visual Studio).
+
+`setup.ps1` makes the Python environment, builds `bin\egcore.dll` (Hindsight's native layer, in Rust, `native\egcore`:
+the sound - devices, captures and their meters, each program's own sound and the mix of programs at their own volumes,
+the filters, playback, and the feeds that write each track into FFmpeg - the controller's inputs, and the window covers)
+with cargo, compiles `bin\egtimer.dll` (Windows' 1 ms timer inside the recording FFmpeg, loaded as a frei0r plugin,
+`native\egtimer.c`) with Zig, and downloads FFmpeg and libmpv into `bin` (each checked against its published SHA-256), whisper.cpp into
 `bin\whisper` (captions), and two models: the noise model for voices (`bin\bd.rnnn`, RNNoise, 300 KB) and the camera's
 person model (`bin\rvm_mobilenetv3_fp16.onnx`, Robust Video Matting, 7.5 MB), each checked against the SHA-256 written
 in `setup.ps1`. EG Tessel is copied from the EG font family folder beside this one; without it Hindsight uses Segoe UI.
@@ -312,6 +322,7 @@ the log if you're happy to share it: it holds file paths, which can include your
 ## Checks
 
 - `tests\test_audio.py`: the sound layer on this PC's real devices (capture modes, loopback, meter, analysis, WAV).
+  It opens the default microphone in each mode.
 - `tests\test_updates.py`: the update check's signatures (RFC 8032's examples, every kind of change to a signed
   installer refused, unsigned and swapped installers not offered), with no network.
 - `tools\mic_check.py`: the microphone test against takes with known values (a good microphone, a quiet one in a noisy
@@ -324,5 +335,6 @@ the log if you're happy to share it: it holds file paths, which can include your
 ## Licence
 
 GNU GPL 3 (LICENSE). FFmpeg and libmpv are GPL builds; EG Tessel is under the SIL Open Font License 1.1; whisper.cpp
-and ONNX Runtime are under the MIT licence; the person model (Robust Video Matting) is under the GNU GPL 3; the noise
+and ONNX Runtime are under the MIT licence; Rust's standard library and the crates in `egcore.dll` (windows, windows-sys,
+libm) are under the MIT licence (and Apache 2.0); the person model (Robust Video Matting) is under the GNU GPL 3; the noise
 model's author says it isn't subject to copyright. `build.ps1` puts each licence in `licenses`.

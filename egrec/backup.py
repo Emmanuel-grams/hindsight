@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
+from pathlib import Path
 
 from .settings import DEFAULTS
 from .i18n import tr
@@ -22,7 +24,43 @@ def make(settings, library=None) -> dict:
     if library is not None:
         data["collections"] = [{"name": n, "files": list(f)} for n, f in library.colls.items()]
         data["stars"] = sorted(library.stars)
+    pics = _pictures(settings)
+    if pics:
+        data["button_pictures"] = pics
     return data
+
+
+def _pictures(settings) -> dict:
+    """The controller buttons' pictures of your own (small PNGs), so a backup brings them back too."""
+    import base64
+    from .padview import pictures_dir
+    out = {}
+    for v in (settings["inputs_looks"] or {}).values():
+        name = Path(str(v.get("picture", ""))).name if isinstance(v, dict) else ""
+        f = pictures_dir() / name
+        if name and f.is_file() and f.stat().st_size < 1024 * 1024:
+            out[name] = base64.b64encode(f.read_bytes()).decode("ascii")
+    return out
+
+
+def _put_pictures(data: dict):
+    import base64
+    from .padview import pictures_dir
+    pics = data.get("button_pictures")
+    if not isinstance(pics, dict):
+        return
+    d = pictures_dir()
+    for name, b64 in pics.items():
+        name = Path(str(name)).name
+        if not re.fullmatch(r"[A-Za-z0-9_]+-[0-9a-f]{10}\.png", name) or not isinstance(b64, str):
+            continue                        # only names Hindsight gives its copies
+        try:
+            raw = base64.b64decode(b64, validate=True)
+            if raw[:8] == b"\x89PNG\r\n\x1a\n" and not (d / name).exists():
+                d.mkdir(parents=True, exist_ok=True)
+                (d / name).write_bytes(raw)
+        except (ValueError, OSError):
+            pass
 
 
 def save(path: str, settings, library=None) -> str:
@@ -77,6 +115,8 @@ def restore(data: dict, settings, library=None, only: dict | None = None) -> dic
     """Puts the backup in place; what was there before, for Undo ({"settings": {...}, "collections", "stars"})."""
     want = changes(settings, data) if only is None else only
     before = {"settings": {k: settings[k] for k in want}}
+    if "inputs_looks" in want:
+        _put_pictures(data)
     for k, v in want.items():
         settings.set(k, v)
     if library is not None:

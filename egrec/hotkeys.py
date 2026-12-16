@@ -260,6 +260,8 @@ ACTIONS = [
     Action("hotkey_marker", EVERYWHERE, tr("Mark a moment"), tr("Puts a marker in the recording or replay, to find it later."),
            "Alt+F8"),
     Action("hotkey_screenshot", EVERYWHERE, tr("Take a screenshot"), tr("Saves a picture of what's being captured."), "Alt+F12"),
+    Action("hotkey_screenshot_area", EVERYWHERE, tr("Take a screenshot of an area"),
+           tr("The screens hold still while you drag over the part to keep."), "Alt+Shift+F12"),
     Action("hotkey_pause", EVERYWHERE, tr("Pause or resume recording"), tr("The paused part is left out of the recording."),
            "Alt+Shift+F9"),
     Action("hotkey_mute", EVERYWHERE, tr("Microphone off or on"), tr("Silence on the microphone's track until you press it "

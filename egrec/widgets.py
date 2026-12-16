@@ -124,12 +124,13 @@ class DropWhenNarrow(QObject):
 class WordsWhenRoom(QObject):
     """Buttons that show only their icon, their words moved to the tool tip, while their row is narrower than it asks
     to be (the timeline's Add music and Reset sound in a small window, in the longer languages), and their words again
-    when there's room. Each button's width with its words is remembered, so the row doesn't flip back and forth."""
+    when there's room; a Segmented among them (whole=True, with icons) shows only its icons the same way. Each one's
+    width with its words is remembered, so the row doesn't flip back and forth."""
 
     def __init__(self, row: QWidget, buttons: tuple):
         super().__init__(row)
         self.row, self.buttons = row, buttons
-        self._words = {b: b.text() for b in buttons}
+        self._words = {b: b.text() if hasattr(b, "text") else "" for b in buttons}
         self._tips = {b: b.toolTip() for b in buttons}
         self._full: dict = {}           # a button's width with its words
         self._short = False
@@ -152,7 +153,8 @@ class WordsWhenRoom(QObject):
             return
         more = 0
         for b in shown:
-            full = self._full.get(b) or b.minimumSizeHint().width() + b.fontMetrics().horizontalAdvance(self._words[b]) + 8
+            full = self._full.get(b) or (b.full_width() if isinstance(b, Segmented) else
+                                         b.minimumSizeHint().width() + b.fontMetrics().horizontalAdvance(self._words[b]) + 8)
             more += max(0, full - b.minimumSizeHint().width())
         if lay.minimumSize().width() + more <= self.row.width():
             self._set(False)
@@ -160,9 +162,13 @@ class WordsWhenRoom(QObject):
     def _set(self, short: bool):
         self._short = short
         for b in self.buttons:
+            if isinstance(b, Segmented):
+                b.set_short(short)
+                continue
             words = self._words[b]
             b.setText("" if short else words)
             b.setIconSize(QSize(15, 15) if short else QSize(19, 15))
+            b.setStyleSheet("QPushButton { padding: 0 6px; }" if short else "")   # as small as the tool buttons
             tip = self._tips[b]
             b.setToolTip(f"{words}\n{tip}" if short and tip else words if short else tip)
             b.setAccessibleName(words)
@@ -551,10 +557,12 @@ class Segmented(QWidget):
     changed = Signal(int)
 
     def __init__(self, options: list[str], parent=None, current: int = 0, icons: list[str] | None = None,
-                 snug: bool = False):
+                 snug: bool = False, whole: bool = False):
         super().__init__(parent)
         self.options, self.icons = options, icons or []
         self.snug = snug                    # each part as wide as its words (else all as wide as the widest)
+        self.whole = whole                  # never narrower than it asks (its row makes room, or shows only icons)
+        self.short = False                  # only its icons (WordsWhenRoom, in a row short of room)
         self.current = current
         self.hover = -1
         self._x = Anim(self, float(current))
@@ -565,13 +573,31 @@ class Segmented(QWidget):
         self.setAccessibleName(" / ".join(options))
         theme.notifier.changed.connect(self.update)
 
-    def _needs(self) -> list[int]:
+    def _needs(self, short: bool | None = None) -> list[int]:
+        if (self.short if short is None else short) and self.icons:
+            return [30] * len(self.options)
         fm = QFontMetrics(theme.font("Body"))
         return [fm.horizontalAdvance(o) + 28 + (20 if self.icons else 0) for o in self.options]
 
+    def _width(self, short: bool | None = None) -> int:
+        need = self._needs(short)
+        return (sum(need) if self.snug else max(need) * len(need)) + 6
+
     def sizeHint(self):
-        need = self._needs()
-        return QSize((sum(need) if self.snug else max(need) * len(need)) + 6, theme.H_CONTROL)
+        return QSize(self._width(), theme.H_CONTROL)
+
+    def minimumSizeHint(self):
+        return self.sizeHint() if self.whole else super().minimumSizeHint()
+
+    def full_width(self) -> int:
+        """Its width with its words."""
+        return self._width(False)
+
+    def set_short(self, short: bool):
+        if short != self.short and self.icons:
+            self.short = short
+            self.updateGeometry()
+            self.update()
 
     def set_current(self, i: int, animate: bool = True):
         i = max(0, min(len(self.options) - 1, i))
@@ -664,6 +690,9 @@ class Segmented(QWidget):
             col = k.text if i == self.current else k.text2
             if not self.isEnabled():
                 col = k.text3
+            if self.short and i < len(self.icons):                  # only the icons (the words are in its tool tip)
+                theme.paint_icon(p, QRectF(r.center().x() - 7, r.center().y() - 7, 14, 14), self.icons[i], col)
+                continue
             icon = icons and i < len(self.icons) and self.icons[i]
             room = int(r.width()) - 12 - (22 if icon else 0)          # too narrow for the words: shortened with …
             o = fm.elidedText(o, Qt.TextElideMode.ElideRight, max(0, room))
@@ -1297,6 +1326,7 @@ class PadField(QLineEdit):
         theme.notifier.changed.connect(lambda: self.off.setIcon(theme.icon("close", "dim")))
         pads.heard.connect(self._heard)
         pads.held.connect(self._held)
+        pads.s.changed.connect(lambda k: k in ("inputs_set", "inputs_looks") and self.update())
         self._show()
 
     def set_value(self, value: str):
@@ -1306,9 +1336,51 @@ class PadField(QLineEdit):
     def _show(self):
         if self._listening:
             return
-        self.setText(self.value or tr("None"))
+        self.setPlaceholderText("")
+        self.setText("" if self.value else tr("None"))     # buttons are drawn as they look (paintEvent)
+        self.setAccessibleDescription(self.value or tr("None"))
         self.off.setVisible(bool(self.value))
-        self.setToolTip(tr("Click, then press buttons on the controller"))
+        self.setToolTip((self.value + "\n" if self.value else "") + tr("Click, then press buttons on the controller"))
+        self.update()
+
+    def _look(self):
+        """The buttons' looks from Settings › Button pictures (made again when they change)."""
+        from . import padview
+        st = self.pads.s
+        key = (st["inputs_set"], repr(sorted(dict(st["inputs_looks"]).items())))
+        if getattr(self, "_look_for", None) != key:
+            self._look_for, self._look_now = key, padview.Look(st)
+        return self._look_now
+
+    def paintEvent(self, e):
+        super().paintEvent(e)
+        if self._listening or not self.value:
+            return
+        from . import gamepad
+        names = gamepad.split(self.value)
+        if not names:
+            return
+        look = self._look()
+        h = max(12.0, self.height() * 0.64)
+        wide = [h if n in ("A", "B", "X", "Y", "Up", "Down", "Left", "Right") and not look.words(n) else h * 1.7
+                for n in names]
+        plus = h * 0.6
+        room = self.width() - (28 if self.off.isVisible() else 8)
+        total = sum(wide) + plus * (len(names) - 1)
+        x = max(4.0, (room - total) / 2)
+        y = (self.height() - h) / 2
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        k = theme.tokens()
+        for i, (n, w) in enumerate(zip(names, wide)):
+            if i:
+                p.setPen(k.text2)
+                p.drawText(QRectF(x, y, plus, h), Qt.AlignmentFlag.AlignCenter, "+")
+                x += plus
+            look.draw_button(p, QRectF(x, y, w, h), n)
+            x += w
+        p.end()
 
     def listen(self):
         if self._listening:

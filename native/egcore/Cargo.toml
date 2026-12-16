@@ -1,0 +1,77 @@
+[package]
+name = "egcore"
+version = "1.0.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Hindsight's native layer: its sound (capture, meters, filters, playback, the tracks fed to FFmpeg), the controller's inputs read every millisecond, chosen windows covered in recordings"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+# test-only exports (egc_probe_*) that run the meter, the spectrum and the maths on given numbers, for comparing them
+# with the C library's; never in a build for Hindsight
+probe = []
+
+[dependencies.windows-sys]
+version = "0.59"
+features = [
+    "Win32_Foundation",
+    "Win32_Devices_HumanInterfaceDevice",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_IO",
+    "Win32_System_Kernel",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Performance",
+    "Win32_System_Pipes",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_UI_Accessibility",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input",
+    "Win32_UI_Input_XboxController",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+# COM, for the sound: Windows' audio interfaces (WASAPI), released when they go out of scope, and #[implement] for the
+# handlers Windows calls (a program's sound ready, a new sound session). 0.58: the last that links through import
+# libraries like windows-sys 0.59 (windows-targets 0.52); newer ones use raw-dylib, which needs dlltool.exe on the PATH
+# with the GNU toolchain.
+[dependencies.windows]
+version = "=0.58.0"
+default-features = false
+features = [
+    "std",
+    "implement",
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    "Win32_UI_Shell_PropertiesSystem",
+]
+
+# #[implement] writes its code against windows_core by that name
+[dependencies.windows-core]
+version = "=0.58.0"
+
+# musl's maths in Rust: sin, cos and tan of huge angles as the C library had them from zig (the rest is ported line
+# for line in sound/dsp.rs's cmath)
+[dependencies.libm]
+version = "0.2.16"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+# unwinding stays on: every function Python calls catches a panic and turns it into an error, so a bug here can't
+# take Hindsight down with it
+panic = "unwind"

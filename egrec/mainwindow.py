@@ -35,7 +35,7 @@ BOTTOM = [("folder", "folder", tr("Open the folder with your clips")), ("setting
 HOTKEYS = {"save": "hotkey_save", "save_30": "hotkey_save_30", "save_120": "hotkey_save_120",
            "record": "hotkey_record", "record_sound": "hotkey_record_sound",
            "replay": "hotkey_replay", "marker": "hotkey_marker",
-           "screenshot": "hotkey_screenshot", "pip": "hotkey_pip", "pause": "hotkey_pause", "mute": "hotkey_mute",
+           "screenshot": "hotkey_screenshot", "screenshot_area": "hotkey_screenshot_area", "pip": "hotkey_pip", "pause": "hotkey_pause", "mute": "hotkey_mute",
            "panel": "hotkey_panel", "fps": "hotkey_fps"}
 INTERACTIVE = (QAbstractButton, QComboBox, QLineEdit, QAbstractSlider, QAbstractSpinBox, QAbstractItemView, QTextEdit,
                Segmented)
@@ -161,6 +161,7 @@ class MainWindow(QWidget):
         self.resize(1260, 820)
         self.hotkeys: Hotkeys | None = None
         self._told_tray = False
+        self._snip = None                       # a screenshot of an area being taken (True: its pictures still coming)
 
         root = QHBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -221,6 +222,13 @@ class MainWindow(QWidget):
         self.panel = None                       # the panel over the game (Alt+F11), made when first opened
         from .fps import FpsCounter
         self.fps = FpsCounter(settings)
+        from .padlog import Log
+        self.inputs = Log(settings)             # the controller's command history, read only while it's on
+        engine.inputs = self.inputs
+        self.settings_page.inputs = self.inputs
+        self.inputs.keep_from = engine.inputs_keep_from
+        self._live_inputs = None
+        self._inputs_live()
         settings.changed.connect(self._setting_changed)
         # clips and recordings kept under the size and time chosen in Settings › Files; and a newer version, if asked
         from .storage import Keeper
@@ -237,6 +245,10 @@ class MainWindow(QWidget):
         self.settings_page.listening.connect(self._keys_listening)
         self._rail_tips()
         self._restore_geometry()
+        # the keys that work everywhere, from the start: also when Hindsight starts in the tray (with Windows) and its
+        # window isn't shown until it's opened from there. Windows sends them to the window, which is made now without
+        # being shown. (Once started: by then the tray is up and the window shown or not, for what's said if keys fail.)
+        QTimer.singleShot(0, self._register_keys)
 
     # ---------------------------------------------------------------- pages
     def go(self, i: int):
@@ -337,6 +349,9 @@ class MainWindow(QWidget):
 
     def shutdown(self):
         self.fps.shutdown()
+        if self._live_inputs is not None:
+            self._live_inputs.close()
+        self.inputs.shutdown()
         if self.panel is not None:
             self.panel.close_panel(False)
             self.panel.close()
@@ -366,12 +381,18 @@ class MainWindow(QWidget):
         if self.hotkeys is None:
             self.hotkeys = Hotkeys(int(self.winId()), self._hotkey)
         failed = self.hotkeys.set({name: self.s[key] for name, key in HOTKEYS.items()})
-        if failed and not self.settings_page.isVisible():      # on the settings page it's said beside the keys
-            keys = ", ".join(failed)
-            self.notify(trn("{keys} is already used by another program, so it won't work here. Choose other keys in Settings.",
-                            "{keys} are already used by another program, so they won't work here. Choose other keys in Settings.",
-                            len(failed), keys=keys), "warn", tr("Settings"),
-                        lambda: self.show_settings("keys"))
+        if not failed:
+            return
+        keys = ", ".join(failed)
+        text = trn("{keys} is already used by another program, so it won't work here. Choose other keys in Settings.",
+                   "{keys} are already used by another program, so they won't work here. Choose other keys in Settings.",
+                   len(failed), keys=keys)
+        if self.isVisible():
+            if not self.settings_page.isVisible():      # on the settings page it's said beside the keys
+                self.notify(text, "warn", tr("Settings"), lambda: self.show_settings("keys"))
+        elif self.tray is not None and self.tray.isVisible():
+            # started in the tray: a note in the window would wait unseen while the keys do nothing in the game
+            self.tray.say(text, lambda: (self.show_settings("keys"), self.bring_up()))
 
     def _rail_tips(self):
         """The rail's tooltips, with the keys chosen in Settings."""
@@ -406,6 +427,8 @@ class MainWindow(QWidget):
             e.add_marker()
         elif name == "screenshot":
             e.screenshot()
+        elif name == "screenshot_area":
+            self.shoot_area()
         elif name == "pip":
             self.toggle_pip()
         elif name == "pause":
@@ -422,6 +445,29 @@ class MainWindow(QWidget):
             self.toggle_panel()
         elif name == "fps":
             self.s.set("fps_counter", not self.s["fps_counter"])
+
+    def shoot_area(self):
+        """A screenshot of an area: every screen held still (its picture), a part dragged out on one, kept."""
+        if self._snip is not None:
+            return
+        self._snip = True
+        self.engine.freeze(self._frozen)
+
+    def _frozen(self, pictures: dict, name: str):
+        from .region import SnipChooser
+        c = SnipChooser(pictures) if pictures else None
+        if c is None or not c.start():
+            self._snip = None
+            self.engine.notice.emit(tr("The screenshot couldn't be taken."), "bad", "")
+            return
+        self._snip = c
+        c.chosen.connect(lambda dev, part: self._snipped(pictures, name, dev, part))
+
+    def _snipped(self, pictures: dict, name: str, dev: int, part):
+        self._snip = None
+        if part is not None and dev in pictures:
+            from . import shots
+            self.engine.save_picture(shots.crop(pictures[dev], part), name)
 
     def _pad(self, setting: str):
         """A controller's buttons for one of the keys that work everywhere."""
@@ -442,6 +488,8 @@ class MainWindow(QWidget):
         if key == "hide_from_capture":
             leave_out_of_capture(self, bool(self.s["hide_from_capture"]))
             sources.include_own = not self.s["hide_from_capture"]
+        if key in ("inputs_on", "inputs_live"):
+            self._inputs_live()
         if key in HOTKEYS.values() and self.hotkeys is not None:
             self._register_keys()
         elif key in self.page_keys.shortcuts:
@@ -449,6 +497,15 @@ class MainWindow(QWidget):
         elif key in ("theme", "accent"):
             theme.apply(QApplication.instance(), theme=self.s["theme"], accent=self.s["accent"])
             self.chrome.colours()
+
+    def _inputs_live(self):
+        """The command history at the side of the screen while playing (Settings › Keys › Controller)."""
+        want = bool(self.s["inputs_on"] and self.s["inputs_live"]) and self.inputs.available()
+        if want and self._live_inputs is None:
+            from .padview import LiveView
+            self._live_inputs = LiveView(self.inputs, self.s)
+        if self._live_inputs is not None:
+            self._live_inputs.setVisible(want)
 
     # ---------------------------------------------------------------- the window
     def _drag_at(self, p: QPoint) -> bool:
@@ -497,8 +554,6 @@ class MainWindow(QWidget):
         leave_out_of_capture(self, bool(self.s["hide_from_capture"]))
         if not self.chrome.framed:
             self.chrome.refresh()
-        if self.hotkeys is None:
-            QTimer.singleShot(0, self._register_keys)
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
@@ -542,17 +597,33 @@ class MainWindow(QWidget):
         self.s.set("geometry", bytes(self.saveGeometry().toHex()).decode("ascii"))
         if self.s["close_to_tray"] and self.tray is not None and self.tray.isVisible() and not getattr(self, "_quitting", False):
             e.ignore()
+            self._put_away()
             self.hide()
             if not self._told_tray:
                 self._told_tray = True
                 busy = self.engine.replay_active or self.engine.recording
-                self.tray.showMessage(tr("Hindsight is still running"),
-                                      (tr("Instant replay keeps going. ") if busy else "") +
-                                      tr("Open it again from the notification area, or quit it there."),
-                                      self.windowIcon(), 4000)
+                self.tray.say((tr("Instant replay keeps going. ") if busy else "") +
+                              tr("Open it again from the notification area, or quit it there."),
+                              title=tr("Hindsight is still running"), ms=4000)
             return
         e.accept()
         self.quitRequested.emit()
+
+    def changeEvent(self, e):
+        if e.type() == QEvent.Type.WindowStateChange and self.isMinimized():
+            self._put_away()
+        super().changeEvent(e)
+
+    def _put_away(self):
+        """The window closed to the tray or minimized: a clip open in the editor stops (its changes kept) and the
+        window comes back on Capture or the clips, as chosen in Settings › Startup; or it's left as it is."""
+        where = self.s["hide_clip"]
+        clips = self.clips
+        if where == "stay" or clips.stack.currentWidget() is not clips.editor or clips.editor.item is None:
+            return
+        clips.editor.close_clip()                   # paused, the timeline kept, back to the list (which unloads it)
+        if where != "clips" and self.stack.currentWidget() is clips:      # (Settings shown over it: stays shown)
+            self.go(0)
 
     def bring_up(self):
         if self.isMinimized():

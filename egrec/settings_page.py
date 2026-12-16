@@ -14,7 +14,7 @@ from pathlib import Path
 from PySide6.QtCore import QEasingCurve, QPropertyAnimation, QRectF, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QKeySequence, QPainter, QPen, QShortcut
 from PySide6.QtWidgets import (QAbstractButton, QCheckBox, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
-                               QScrollArea, QSpinBox, QVBoxLayout, QWidget)
+                               QMenu, QScrollArea, QSpinBox, QVBoxLayout, QWidget)
 
 from . import audio, camera, encoders, hotkeys, paths, personkey, replay_guard, sources
 from .engine import custom_size
@@ -67,6 +67,8 @@ MEMORY = [(1, tr("Up to 1 GB")), (2, tr("Up to 2 GB")), (3, tr("Up to 3 GB")), (
 AFTER = [(0, tr("Off")), (5, tr("5 seconds")), (10, tr("10 seconds")), (15, tr("15 seconds")), (30, tr("30 seconds"))]
 FPS_CORNERS = [("top_left", tr("Top left")), ("top_right", tr("Top right")), ("bottom_left", tr("Bottom left")),
                ("bottom_right", tr("Bottom right"))]
+HIDE_CLIP = [("capture", tr("Stop it, back to Capture")), ("clips", tr("Stop it, back to the clips")),
+             ("stay", tr("Leave it open and playing"))]
 AUTO_SOURCE = [("either", tr("The microphone or PC sound")), ("mic", tr("The microphone")), ("pc", tr("PC sound"))]
 AUTO_SENS = [("low", tr("Only very loud")), ("medium", tr("Clearly louder than usual")), ("high", tr("A bit louder than usual"))]
 AUTO_LEN = [(15, tr("15 seconds")), (30, tr("30 seconds")), (45, tr("45 seconds")), (60, tr("1 minute")), (90, tr("1.5 minutes"))]
@@ -648,6 +650,7 @@ class SettingsPage(QWidget):
                   "screenshots, and of other programs' captures such as screen sharing. On: it's recorded like any other "
                   "window, and can be chosen as the window to capture. Picture in picture is always left out."),
                   self.self_switch, "eye"))
+        self._cover_rows(g)
         g.add(Row(tr("Preview on the Capture page"), tr("A live picture of what's captured. It only runs while you can see it."),
                   self._toggle("preview", tr("Preview on the Capture page")), "eye"))
         g.add(Row(tr("Preview smoothness"), tr("How far the preview and picture in picture are behind the screen. Faster uses a "
@@ -1118,6 +1121,162 @@ class SettingsPage(QWidget):
             self.pad_rows["pad_" + a.setting] = g.add(Row(a.title, "", f))
         self.pads.connected.connect(lambda _: self._pad_text())
         self._pad_text()
+        self._history_rows()
+
+    def _history_rows(self):
+        """The controller's command history (padlog, padview): on or off, live on the screen, how it looks."""
+        from . import padlog, padview
+        sub = theme.label(tr("Command history"), "Strong")
+        sub.setProperty("over_group", True)
+        sub.setContentsMargins(2, 8, 0, 0)
+        self.col.addWidget(sub)
+        note = theme.label(tr("As fighting games show it in training mode: each change of the controller on a line of its "
+                              "own, the newest on top, with how many frames it lasted. Kept with every clip and recording "
+                              "(never drawn into them), so the clip editor can show it and save it into a video."),
+                           "Caption", "dim")
+        note.setProperty("over_group", True)
+        note.setWordWrap(True)
+        note.setContentsMargins(2, 0, 0, 2)
+        self.col.addWidget(note)
+        g = Group()
+        self.col.addWidget(g)
+        self.inputs_group = g
+        on = Row(tr("Keep a command history"), tr("The controller is read a thousand times a second while this is on, so "
+                 "a button held for a single frame is caught. With a controller in it takes about 1 % of one processor "
+                 "core; with none, nothing."), self._toggle("inputs_on", tr("Keep a command history")), "history")
+        if not padlog.Log.available():
+            on.setEnabled(False)
+            on.set_error(tr("Hindsight's controller reader (egcore.dll) is missing: install Hindsight again."))
+        g.add(on)
+        sides = [("left", tr("Left")), ("right", tr("Right"))]
+        self.inputs_rows = [
+            g.add(Row(tr("Show it while playing"), tr("At the side of the screen, over the game. It can't be clicked and "
+                      "it's never in a clip."), self._toggle("inputs_live", tr("Show it while playing")), "eye").nest()),
+            g.add(Row(tr("Side of the screen"), "", self._combo("inputs_live_side", sides, 200)).nest()),
+            g.add(Row(tr("Size"), "", self._combo("inputs_live_size", [(k, n) for k, n, _ in padview.SIZES], 200)).nest()),
+            g.add(Row(tr("Directions"), tr("Arrows, or the numbers fighting games write moves in (5 is neutral, 6 is "
+                      "forward, 2 is down), as if facing right."), self._combo("inputs_notation", padview.NOTATIONS, 200),
+                      "up")),
+        ]
+        looks = Row(tr("Button pictures"), tr("Xbox, PlayStation shapes or plain names to start from; any button can "
+                    "have words (LP, MK…) or a picture of your own."), None, "image")
+        looks.add(self._combo("inputs_set", padview.SETS, 200))
+        change = button(tr("Change…"), "ghost")
+        change.setAccessibleName(tr("Change the button pictures"))
+        change.clicked.connect(self._button_looks)
+        looks.add(change)
+        g.add(looks)
+        self.inputs_rows.append(looks)
+        self._inputs_state()
+
+    def _cover_rows(self, g):
+        """Hide windows: on or off, and the programs it covers (added from the open ones, or any program file)."""
+        from . import covers
+        on = Row(tr("Hide windows"), tr("Programs you choose (a chat, a browser, a password manager) are covered in "
+                 "recordings, instant replay and screenshots wherever they are on the screen, following them as they "
+                 "move. Only what can be seen is covered: a window on top of them isn't. The picture is then made on the "
+                 "processor, as with the camera: with a graphics card's encoder about a third of a core at 1080p 60 fps, "
+                 "and up to a fifth more while large windows are covered."),
+                 self._toggle("cover_on", tr("Hide windows")), "eye_off")
+        if not covers.available():
+            on.setEnabled(False)
+            on.set_error(tr("Hindsight's window follower (egcore.dll) is missing: install Hindsight again."))
+        self.cover_group = g
+        g.add(on)
+        box = QWidget()
+        bl = QHBoxLayout(box)
+        bl.setContentsMargins(0, 0, 0, 0)
+        bl.setSpacing(6)
+        add = button(tr("Add…"), "ghost", "add")
+        add.setAccessibleName(tr("Add a program to hide"))
+        add.clicked.connect(lambda: self._cover_menu(add, True))
+        self.cover_remove = button(tr("Remove…"), "ghost", "minus")
+        self.cover_remove.setAccessibleName(tr("Stop hiding a program"))
+        self.cover_remove.clicked.connect(lambda: self._cover_menu(self.cover_remove, False))
+        bl.addWidget(add)
+        bl.addWidget(self.cover_remove)
+        self.cover_list = g.add(Row(tr("Programs"), "", box, "apps").nest())
+        self._cover_state()
+
+    @staticmethod
+    def _program_name(exe: str) -> str:
+        return os.path.splitext(exe)[0]
+
+    def _cover_state(self):
+        rows = getattr(self, "cover_list", None)
+        if rows is None:
+            return
+        progs = [p for p in (self.s["cover_programs"] or []) if isinstance(p, str)]
+        self.cover_group.set_visible(self.cover_list, bool(self.s["cover_on"]))
+        self.cover_list.set_text(", ".join(self._program_name(p) for p in progs) if progs else
+                                 tr("None yet: add the programs to hide."))
+        self.cover_remove.setEnabled(bool(progs))
+
+    def _cover_menu(self, anchor, adding: bool):
+        """Adding: the programs with a window open now, and any program file; removing: those chosen."""
+        progs = [p for p in (self.s["cover_programs"] or []) if isinstance(p, str)]
+        chosen = {p.lower() for p in progs}
+        m = QMenu(self)
+        acts = {}
+        if adding:
+            seen = {}
+            for w in sources.windows():
+                exe = os.path.basename(w.exe) if w.exe else ""
+                if exe and exe.lower() not in chosen and exe.lower() not in {k.lower() for k in seen}:
+                    seen[exe] = w.icon
+            for exe in sorted(seen, key=str.lower):
+                a = m.addAction(seen[exe], self._program_name(exe)) if seen[exe] else m.addAction(self._program_name(exe))
+                acts[a] = exe
+            if not acts:
+                m.addAction(tr("No other program has a window open")).setEnabled(False)
+            m.addSeparator()
+            browse = m.addAction(theme.icon("folder"), tr("Choose a program file…"))
+        else:
+            browse = None
+            for exe in progs:
+                acts[m.addAction(self._program_name(exe))] = exe
+        m.aboutToShow.connect(lambda: theme.round_popup(m))
+        got = m.exec(anchor.mapToGlobal(anchor.rect().bottomLeft()))
+        if got is None:
+            return
+        if got is browse:
+            path, _ = QFileDialog.getOpenFileName(self, tr("A program to hide"), os.environ.get("ProgramFiles", ""),
+                                                  tr("Programs (*.exe)"))
+            if not path:
+                return
+            exe = os.path.basename(path)
+        elif got in acts:
+            exe = acts[got]
+        else:
+            return
+        new = [p for p in progs if p.lower() != exe.lower()] if not adding else \
+            progs + ([exe] if exe.lower() not in chosen else [])
+        self.s.set("cover_programs", new)
+
+    def _inputs_state(self):
+        rows = getattr(self, "inputs_rows", None)
+        if not rows:
+            return
+        on = bool(self.s["inputs_on"])
+        for r in rows[:3]:
+            self.inputs_group.set_visible(r, on)
+        live = on and bool(self.s["inputs_live"])
+        for r in rows[1:3]:
+            self.inputs_group.set_visible(r, live)
+
+    def _button_looks(self):
+        from .padlooks import ButtonLooks
+        d = getattr(self, "_looks", None)
+        if d is not None:
+            try:
+                d.raise_()
+                d.activateWindow()
+                return
+            except RuntimeError:                # closed (deleted on close)
+                pass
+        self._looks = ButtonLooks(self.window(), self.s, getattr(self, "inputs", None))
+        self._looks.destroyed.connect(lambda: setattr(self, "_looks", None))
+        self._looks.show()
 
     def _pad_text(self):
         state = (tr("A controller is connected.") if self.pads.any_connected else
@@ -1155,6 +1314,8 @@ class SettingsPage(QWidget):
         self.folder_row.add(self.default_folder)
         g.add(Row(tr("Inside it"), tr("Clips, Recordings, Screenshots, Microphone and Exports each have their own folder."),
                   None, "grid"))
+        g.add(Row(tr("Copy screenshots"), tr("Each screenshot goes on the clipboard as well, ready to paste in a chat."),
+                  self._toggle("screenshot_copy", tr("Copy screenshots")), "copy"))
         self.storage_row = g.add(Row(tr("Keep clips and recordings under"), tr("When there's more, the oldest go to the Recycle "
                                      "Bin. Starred ones always stay."), self._combo("storage_gb", STORAGE, 200), "drive"))
         g.add(Row(tr("Keep them for"), tr("Older ones go to the Recycle Bin. Starred ones always stay."),
@@ -1186,6 +1347,9 @@ class SettingsPage(QWidget):
                                  self._toggle("start_minimized", tr("Start in the tray")), "eye_off"))
         g.add(Row(tr("Keep running when the window is closed"), tr("Closing the window leaves Hindsight in the tray, with its "
                   "keys working. Quit from the tray's menu."), self._toggle("close_to_tray", tr("Keep running in the tray")), "pin"))
+        g.add(Row(tr("A clip open when the window goes"), tr("When the window is closed or minimized with a clip open in "
+                  "the editor: it stops, and Hindsight opens again on Capture or the clips. Your changes to it are "
+                  "kept."), self._combo("hide_clip", HIDE_CLIP, 260), "film"))
         g.add(Row(tr("Show a message on the screen"), tr("A small note in the corner when a clip, recording or screenshot is "
                   "saved. It doesn't take the keyboard or the mouse from your game."),
                   self._toggle("notify_overlay", tr("Show a message on the screen")), "info"))
@@ -1330,6 +1494,7 @@ class SettingsPage(QWidget):
                 w.setText(str(v or ""))
         self.self_switch.setChecked(not s["hide_from_capture"])
         self._key_backs()
+        self._inputs_state()
         self._replay_show()
         self._auto_state()
         self._fill_screens()
@@ -1701,6 +1866,8 @@ class SettingsPage(QWidget):
             self._sound_state()
         elif key in ("audio_lossless", "mic2"):
             self._sound_state()
+        elif key in ("inputs_on", "inputs_live"):
+            self._inputs_state()
         elif key in ("settings_advanced_open", "rate_control", "enc_mbps", "enc_speed"):
             self._advanced_state()
         elif key == "folder":
@@ -1709,6 +1876,8 @@ class SettingsPage(QWidget):
             self._buffer_text()
         elif key == "hide_from_capture":
             self.self_switch.setChecked(not v)
+        elif key in ("cover_on", "cover_programs"):
+            self._cover_state()
         elif key == "quality":
             self._quality_text()
             self._replay_text()

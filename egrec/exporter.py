@@ -6,6 +6,7 @@ from __future__ import annotations
 import math
 import os
 import re
+import shutil
 import subprocess
 import threading
 from dataclasses import dataclass, field
@@ -442,7 +443,8 @@ def _sound_tail(g: _Graph, job: Job, outs: list[tuple[str, str]], measured: dict
     return res
 
 
-def _picture(g: _Graph, job: Job, p: Plan, video: str, textfile: str = "", srt: str = "") -> str:
+def _picture(g: _Graph, job: Job, p: Plan, video: str, textfile: str = "", srt: str = "",
+             hist: dict | None = None) -> str:
     """The picture, from its pad (the parts already joined) to [v]: HDR to SDR, zoom and colour, the speed, the frame
     rate, its size and shape, then text, burned-in captions and fades in the saved part's time."""
     pre = []
@@ -500,6 +502,14 @@ def _picture(g: _Graph, job: Job, p: Plan, video: str, textfile: str = "", srt: 
         y = f"{my}" if logo.where in ("tl", "tr") else f"H-h-{my}"
         g.add(f"{pic}{lg}overlay={x}:{y}:format=auto{o}")
         pic = o
+    if hist:                                        # the command history: a picture for each change, in turn
+        for lst, x, y in ((hist["panels"], hist["x"], hist["y"]), (hist.get("counts"), hist.get("cx"), hist.get("cy"))):
+            if not lst:
+                continue
+            hl, o = g.label("hl"), g.label("ho")
+            g.add(f"movie=filename={edits.esc(edits.safe_file(lst))}:f=concat:format_opts='safe=0',format=rgba{hl}")
+            g.add(f"{pic}{hl}overlay={x}:{y}:format=auto:eof_action=repeat{o}")
+            pic = o
     if job.edit.fade_picture and job.preset != "gif":
         post.append(edits.fades(job.out_seconds, job.edit.fade, picture=True))
     pic = g.chain(pic, post, "q")
@@ -727,10 +737,32 @@ class Exporter(QObject):
     def _clear_temps(self):
         for p in self._temps:
             try:
-                p.unlink()
+                if p.is_dir():
+                    shutil.rmtree(p, ignore_errors=True)
+                else:
+                    p.unlink()
             except OSError:
                 pass
         self._temps = []
+
+    def _inputs_burn(self, job: Job, p: Plan) -> dict | str | None:
+        """The command history's pictures for this save (padview.burn), in a folder of its own that goes with the
+        other temporary files; None when it isn't drawn, or text saying why it can't be."""
+        e = job.edit.inputs
+        if e is None or job.preset in ("copy", "audio"):
+            return None
+        from . import padlog, padview
+        data = padlog.cut(padlog.read(job.source), job.parts, job.speed)
+        if not data:
+            return None
+        dev = e.dev if e.dev >= 0 and any(x[1] == e.dev for x in data["events"]) else padlog.main_device(data)
+        folder = self._temp("-inputs")
+        try:
+            return padview.burn(data, dev, p.width, p.height,
+                                padview.Style(e.side, e.size, e.lines, e.counts, e.notation),
+                                padview.Look(self.s), str(folder), job.out_seconds, p.fps)
+        except OSError as err:
+            return str(err)
 
     def _extras(self, job: Job, n_inputs: int, video: bool, parts: list | None = None
                 ) -> tuple[list[str], str | None, str, str, list[str]]:
@@ -952,10 +984,13 @@ class Exporter(QObject):
             measured = self._measure(job, inputs + extra, ins, first_only, music_in, target)
             if self.cancelled:
                 return False, tr("Cancelled.")
+        hist = self._inputs_burn(job, p)
+        if isinstance(hist, str):
+            return False, hist
         g = _Graph()
         video, _kind, outs = _sound(g, job, ins, first_only, music_in, True)
         outs = _sound_tail(g, job, outs, measured, target)
-        vout = _picture(g, job, p, video, textfile, srt)
+        vout = _picture(g, job, p, video, textfile, srt, hist)
         a_maps = [x for lab, _t in outs for x in ("-map", _map(lab))]
         names = _names([t for _l, t in outs])
         common = [*inputs, *extra, "-filter_complex", g.text(), "-map", vout, *a_maps, *keep_caps]
@@ -1103,11 +1138,15 @@ class Joiner(Exporter):
                 ok, msg = False, tr("Cancelled.")
             if ok:
                 os.replace(tmp, out)
-                # markers and track names for the clips page, the markers moved to where each clip now starts
-                markers, at = [], 0.0
+                # markers and track names for the clips page, the markers moved to where each clip now starts;
+                # the controller's changes too, each clip's after the one before
+                from . import padlog
+                markers, at, inputs = [], 0.0, []
                 for it, inf in zip(items, infos):
                     markers += [round(at + m, 3) for m in (it.markers or [])]
+                    inputs.append((padlog.read(it.path), at))
                     at += inf["duration"] - d
+                padlog.write(str(out), padlog.join(inputs))
                 side = Path(str(out) + ".json")
                 side.write_text(json.dumps({"title": out.stem, "markers": markers, "tracks": tracks,
                                             "joined": [Path(it.path).name for it in items], "duration": total,
@@ -1198,50 +1237,127 @@ def waveform(path: str, track: int = 0, per_second: int = 100) -> list[float]:
 LEVEL_STEP = 0.05           # seconds: the clip editor's meters show each track's level in steps this long
 
 
-def track_levels(path: str, n: int) -> list[list[tuple[float, float, float, float]]]:
+def track_levels(path: str, n: int, duration: float = 0.0) -> list[list[tuple[float, float, float, float]]]:
     """How loud each of n sound tracks is every LEVEL_STEP s: (left peak, right peak, left RMS, right RMS) in dB, for
-    the clip editor's meters. One pass of FFmpeg for all of them."""
-    import tempfile
+    the clip editor's meters. duration: the file's, when known (else it's measured).
+
+    One FFmpeg decodes the tracks side by side into one stream, and numpy adds them up: the same values as FFmpeg's
+    astats gave (measured: equal to 0.0001 dB), in 0.75 s for five tracks of a minute where astats took 1.9 s, and a
+    long recording took longer than the two minutes it was given, so its meters never came. Kept for the file (its
+    size and time), so opening it again is at once."""
+    import hashlib
     if n <= 0:
         return []
-    with tempfile.TemporaryDirectory(prefix="hs-levels-") as d:
-        parts, maps = [], []
-        for i in range(n):
-            parts.append(f"[0:a:{i}]aresample=48000,aformat=sample_fmts=flt:channel_layouts=stereo,"
-                         f"asetnsamples=n={int(48000 * LEVEL_STEP)}:p=0,astats=metadata=1:reset=1:"
-                         f"measure_perchannel=Peak_level+RMS_level:measure_overall=none,"
-                         f"ametadata=mode=print:file=t{i}.txt[l{i}]")
-            maps += ["-map", f"[l{i}]"]
-        try:
-            subprocess.run([paths.ffmpeg(), "-hide_banner", "-loglevel", "error", "-nostdin", "-i", path,
-                            "-filter_complex", ";".join(parts), *maps, "-f", "null", "-"], cwd=d, capture_output=True,
-                           timeout=120, creationflags=paths.no_window())
-        except (OSError, subprocess.TimeoutExpired):
-            return []
-        out = []
-        for i in range(n):
-            rows: list[tuple[float, float, float, float]] = []
-            cur = [-120.0] * 4
-            try:
-                text = Path(d, f"t{i}.txt").read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                out.append([])
-                continue
-            for line in text.splitlines():
-                if line.startswith("frame:"):
-                    rows.append(tuple(cur))
-                    cur = [-120.0] * 4
-                    continue
-                key, _, v = line.partition("=")
-                try:
-                    db = max(-120.0, float(v))
-                except ValueError:
-                    continue
-                ch = 0 if ".1." in key else 1
-                if key.endswith("Peak_level"):
-                    cur[ch] = db
-                elif key.endswith("RMS_level"):
-                    cur[2 + ch] = db
-            rows.append(tuple(cur))
-            out.append(rows[1:])            # each frame's values come after its "frame:" line
-        return out
+    try:
+        st = os.stat(path)
+    except OSError:
+        return []
+    key = hashlib.sha1(f"levels|{path}|{st.st_mtime}|{st.st_size}|{n}|{LEVEL_STEP}".encode()).hexdigest()[:20]
+    kept = paths.cache_dir() / "levels" / f"{key}.npy"
+    got = _kept_levels(kept, n)
+    if got is not None:
+        return got
+    rows = _measure_levels(path, n, duration)
+    if rows is not None:
+        _keep_levels(kept, rows)
+        return [[tuple(r) for r in t.tolist()] for t in rows]
+    return []
+
+
+KEEP_LEVELS = 64 << 20      # bytes of kept levels, the newest used; a minute of five tracks is 50 KB
+
+
+def _kept_levels(f: Path, n: int):
+    import numpy as np
+    try:
+        a = np.load(f, allow_pickle=False)
+    except (OSError, ValueError, EOFError):
+        return None
+    if a.ndim != 3 or a.shape[0] != n or a.shape[2] != 4:
+        return None
+    try:
+        os.utime(f)                         # used now: kept longer
+    except OSError:
+        pass
+    return [[tuple(r) for r in t.astype("float64").tolist()] for t in a]
+
+
+def _keep_levels(f: Path, rows) -> None:
+    import numpy as np
+    try:
+        f.parent.mkdir(parents=True, exist_ok=True)
+        tmp = f.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
+        with open(tmp, "wb") as out:
+            np.save(out, np.stack(rows).astype("float16"), allow_pickle=False)     # dB to 0.06 dB: plenty for a meter
+        os.replace(tmp, f)
+        files = sorted(((e.stat().st_mtime, e.stat().st_size, e.path) for e in os.scandir(f.parent)
+                        if e.name.endswith(".npy")), reverse=True)
+        total = 0
+        for _, size, p in files:
+            total += size
+            if total > KEEP_LEVELS:
+                os.remove(p)
+    except OSError:
+        pass
+
+
+def _measure_levels(path: str, n: int, duration: float):
+    """The rows of each track as numpy arrays (rows x 4, dB), or None if FFmpeg couldn't read them."""
+    import numpy as np
+    block = int(round(48000 * LEVEL_STEP))
+    ch = 2 * n
+    each = "aresample=48000,aformat=sample_fmts=flt:channel_layouts=stereo"
+    if n == 1:
+        graph, until = f"[0:a:0]{each}[m]", []
+    else:
+        # side by side as one stream of 2n channels; one track ending first goes on as silence (amerge would stop
+        # there) until the file's end
+        if duration <= 0:
+            from . import library
+            duration = float(library.probe(path).get("duration") or 0.0)
+        if duration <= 0:
+            return None
+        graph = ";".join(f"[0:a:{i}]{each},apad[a{i}]" for i in range(n))
+        graph += ";" + "".join(f"[a{i}]" for i in range(n)) + f"amerge=inputs={n}[m]"
+        until = ["-t", f"{duration:.3f}"]
+    try:
+        proc = children.adopt(subprocess.Popen(
+            [paths.ffmpeg(), "-hide_banner", "-loglevel", "error", "-nostdin", "-i", path, "-filter_complex", graph,
+             "-map", "[m]", *until, "-f", "f32le", "-"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            creationflags=paths.no_window()))
+    except OSError:
+        return None
+    stop = threading.Timer(600, proc.kill)  # (a stuck FFmpeg: an hour of five tracks takes about 45 s)
+    stop.daemon = True
+    stop.start()
+    peaks, rms = [], []
+    try:
+        while True:
+            data = proc.stdout.read(block * ch * 4 * 100)      # whole steps, but at the end
+            if not data:
+                break
+            x = np.frombuffer(data, dtype="<f4")
+            x = x[:len(x) // ch * ch].reshape(-1, ch)
+            whole = len(x) // block * block
+            if whole:
+                a = x[:whole].reshape(-1, block, ch)
+                peaks.append(np.abs(a).max(axis=1))
+                rms.append(np.sqrt(np.square(a).mean(axis=1)))
+            if len(x) > whole:              # the last, shorter step
+                a = x[whole:]
+                peaks.append(np.abs(a).max(axis=0)[None])
+                rms.append(np.sqrt(np.square(a).mean(axis=0))[None])
+        proc.wait()
+    except (OSError, ValueError):
+        proc.kill()
+        return None
+    finally:
+        stop.cancel()
+    if proc.returncode != 0 or not peaks:
+        return None
+    pk, rm = np.concatenate(peaks), np.concatenate(rms)
+    out = []
+    for i in range(n):
+        v = np.concatenate([pk[:, 2 * i:2 * i + 2], rm[:, 2 * i:2 * i + 2]], axis=1)
+        out.append(np.maximum(20 * np.log10(np.maximum(v, 1e-7)), -120.0))
+    return out

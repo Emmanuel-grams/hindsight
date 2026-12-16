@@ -60,6 +60,8 @@ Type: filesandordirs; Name: "{app}\_internal"
 Type: files; Name: "{app}\EG Recorder.exe"
 Type: files; Name: "{autoprograms}\EG Recorder.lnk"
 Type: files; Name: "{autodesktop}\EG Recorder.lnk"
+; the C sound library of 1.2.1 and before (the sound is in bin\egcore.dll now)
+Type: files; Name: "{app}\bin\egcapture.dll"
 
 [Files]
 Source: "{#SrcDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs

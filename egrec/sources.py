@@ -232,6 +232,33 @@ def hdr_on(m: Monitor) -> bool:
     return hdr_states().get(m.name, (False, False))[1]
 
 
+class _SDR_WHITE(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_uint32), ("size", ctypes.c_uint32), ("adapterId", _LUID), ("id", ctypes.c_uint32),
+                ("SDRWhiteLevel", ctypes.c_uint32)]
+
+
+def sdr_white(m: Monitor) -> float:
+    """How bright Windows shows ordinary (SDR) white on this screen while it's in HDR, in nits: Settings › Display ›
+    HDR › SDR content brightness. 203 (the usual reference white) when Windows doesn't say."""
+    n_paths, n_modes = ctypes.c_uint32(), ctypes.c_uint32()
+    try:
+        if _u.GetDisplayConfigBufferSizes(2, ctypes.byref(n_paths), ctypes.byref(n_modes)):
+            return 203.0
+        paths_, modes = (_PATH * n_paths.value)(), (_MODE * n_modes.value)()
+        if _u.QueryDisplayConfig(2, ctypes.byref(n_paths), paths_, ctypes.byref(n_modes), modes, None):
+            return 203.0
+        for p in paths_[:n_paths.value]:
+            name = _SOURCE_NAME(1, ctypes.sizeof(_SOURCE_NAME), p.sourceInfo.adapterId, p.sourceInfo.id)
+            if _u.DisplayConfigGetDeviceInfo(ctypes.byref(name)) or name.viewGdiDeviceName != m.name:
+                continue
+            w = _SDR_WHITE(11, ctypes.sizeof(_SDR_WHITE), p.targetInfo.adapterId, p.targetInfo.id)   # SDR_WHITE_LEVEL
+            if not _u.DisplayConfigGetDeviceInfo(ctypes.byref(w)) and w.SDRWhiteLevel:
+                return max(40.0, min(1000.0, w.SDRWhiteLevel * 80.0 / 1000.0))     # 1000 is 80 nits
+    except (OSError, AttributeError):
+        pass
+    return 203.0
+
+
 def monitor_index_of(hwnd: int, mons: list[Monitor]) -> int:
     """Which of these displays the window is mostly on (-1: none)."""
     return next((i for i, m in enumerate(mons) if hwnd and on_monitor(hwnd, m)), -1)

@@ -3,7 +3,7 @@
 __pycache__/
 *.pyc
 
-# Downloaded or compiled by setup.ps1 (FFmpeg, libmpv, egcapture.dll; about 300 MB)
+# Downloaded or compiled by setup.ps1 (FFmpeg, libmpv, egcore.dll; about 300 MB)
 bin/
 
 # EG Tessel (SIL OFL 1.1) and its OFL.txt, copied from the EG font family folder by tools/copy_fonts.ps1: shipped with
@@ -27,3 +27,6 @@ releases/
 
 # logs
 *.log
+
+# Rust build output (native/egcore: cargo build --release)
+native/egcore/target/

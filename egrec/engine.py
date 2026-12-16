@@ -2,8 +2,8 @@
 pieces of one second. Instant replay keeps the newest pieces; a clip is the last minutes of them joined without being
 encoded again; a recording is every piece from start to stop. Nothing runs while neither is on.
 
-Sound comes from egcapture.dll (WASAPI: what the PC plays, and the microphone) through named pipes, each kept on the
-same clock as the picture:
+Sound comes from egcore.dll (WASAPI: what the PC plays, and the microphone) through named pipes, written by its sound
+feeds (one thread per track, egs_feed_*), each kept on the same clock as the picture:
 
 - The picture's time is set by FFmpeg's setpts from the wall clock of its first frame, minus T0, the moment the session
   started (time.time()); the audio's first sample is the one recorded at T0 (QPC, time.perf_counter(), read together).
@@ -12,7 +12,6 @@ same clock as the picture:
 """
 from __future__ import annotations
 
-import array
 import collections
 import ctypes
 import json
@@ -30,7 +29,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
-from . import audio, camera, children, crashlog, edits, encoders, filters, loud, mempieces, paths, personkey, sources
+from . import audio, camera, children, covers, crashlog, edits, egcore, encoders, filters, loud, mempieces, paths, personkey, sources
 from .i18n import tr, trn
 
 SEGMENT = 1.0                 # seconds in a piece
@@ -74,6 +73,8 @@ PROGRAM_SLOTS = 12            # places for programs' own tracks (each takes one 
 SOURCES = ("system", "mic", "mic2", "card")
 SOURCE_NAMES = {"system": "PC sound", "mic": "Microphone", "mic2": "Microphone 2", "card": "Capture card"}
 TOLERANCE = 0.02              # seconds sound may be off before it is put right
+APP_TIMED = ("app", "mix", "notme")     # sound timed by process loopback's stamps (AudioHub.lag)
+GAPPY = ("system", "app", "notme")      # loopback: nothing comes while it's quiet (Feed: silence, then sound exactly)
 BUFFER_NAME = "Hindsight replay"  # the folder of its own the replay keeps its pieces in, in a place chosen in Settings
 NATIVE_MOST = 240             # "the screen's own rate" goes up to this: Windows' screen capture gives about 260 a second
 MAX_WIDTH = {"h264": 4096, "hevc": 8192, "av1": 8192}       # the widest picture each codec takes (graphics cards' limits)
@@ -118,6 +119,7 @@ class VideoPlan:
     screens: list = field(default_factory=list)
     cam: str = ""
     parts: list = field(default_factory=list)        # graphs of their own (a screen each) whose outputs graph joins
+    covers: list = field(default_factory=list)       # covers.Area for each graph that covers chosen windows
 
 _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
 _k32.CreateNamedPipeW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
@@ -317,13 +319,6 @@ def _mix_graph(labels: list[str], sep: bool, duck: bool) -> tuple[list[str], lis
     return graph, ["-map", "[mix]"] + ([x for k in labels for x in ("-map", f"[{k}B]")] if sep else [])
 
 
-def _loud(data: bytes) -> bool:
-    """Float sound louder than -70 dB somewhere."""
-    a = array.array("f")
-    a.frombytes(data[: len(data) // 4 * 4])
-    return bool(a) and (max(a) > 3e-4 or min(a) < -3e-4)
-
-
 def _track_titles(labels: list[str], separate: bool, own: list) -> list[str]:
     """The names of a capture's sound tracks, in order (labels: "system", "mic" and "mic2", those it has): with two or
     more, the mix first (and each on its own with separate tracks)."""
@@ -371,14 +366,27 @@ class Pipe:
         return self.connected
 
     def write(self, data: bytes) -> bool:
-        view = memoryview(data)
+        """All of it, waiting while the pipe is full (FFmpeg reads at its own pace). The bytes go to Windows as they are,
+        not copied first."""
+        if not isinstance(data, bytes):
+            data = bytes(data)
         done = wintypes.DWORD(0)
-        while len(view):
-            buf = (ctypes.c_char * len(view)).from_buffer_copy(view)
-            if not _k32.WriteFile(self.h, buf, len(view), ctypes.byref(done), None):
+        while data:
+            if not _k32.WriteFile(self.h, data, len(data), ctypes.byref(done), None):
                 return False
-            view = view[done.value:]
+            data = data[done.value:]
         return True
+
+    def take(self):
+        """The handle, handed over (a native feed's from now: it waits for FFmpeg, writes, and closes it); None if it
+        has gone already. unblock() still works: by name."""
+        h, self.h = self.h, None
+        return h
+
+    def give_back(self, h):
+        """A handle taken that wasn't used after all."""
+        if h is not None and self.h is None:
+            self.h = h
 
     def unblock(self):
         """If nobody connected (FFmpeg didn't start), connect to ourselves so the waiting thread can leave."""
@@ -412,6 +420,18 @@ class AudioHub:
         # the programs' own tracks, while capture runs: the program in each (first process, program file), and what was
         # in each and when there was sound in it, on time.perf_counter()'s clock, for naming a clip's tracks
         self.capturing = False
+        # How late process loopback's stamps put a program's sound, against the PC's sound from the device (lag()):
+        # measured while both are captured, kept for when they aren't.
+        self._taps: dict[str, collections.deque] = {}      # key -> recent blocks: (when, bytes, channels, capture)
+        self._tap_lock = threading.Lock()
+        self._lag_est: dict[str, tuple] = {}               # key -> (the capture measured, its last measurements, when)
+        self._lag_by: dict[str, float] = {}
+        try:
+            self._lag_all = max(0.0, min(0.08, float(settings["app_sound_lag_ms"]) / 1000.0))
+        except (TypeError, ValueError):
+            self._lag_all = 0.01
+        self._lag_learned: float | None = None              # a new measurement, kept in the settings by ensure()
+        self._aligner: threading.Thread | None = None
         self.slots: list[tuple[int, str] | None] = [None] * PROGRAM_SLOTS
         self.slot_log: list[tuple[float, int, str, str]] = []     # (when, slot, program file or "" for none, name)
         self.heard: list[list[float]] = [[] for _ in range(PROGRAM_SLOTS)]     # each 0.5 s with sound, by its start
@@ -590,6 +610,9 @@ class AudioHub:
     def ensure(self, need: bool):
         """Opens what is switched on and needed, closes the rest; reopens a device that went away (every 2 s), and
         follows programs that start, stop or start again."""
+        learned = self._lag_learned
+        if learned is not None and abs(learned * 1000 - float(self.s["app_sound_lag_ms"] or 0)) >= 1.0:
+            self.s.set("app_sound_lag_ms", round(learned * 1000, 1))
         with self._lock:
             keys = self.keys() if need else []
             procs = audio.processes() if any(k == "game" or k.startswith("slot:") for k in keys) or (
@@ -649,6 +672,117 @@ class AudioHub:
     def get(self, key: str) -> audio.Capture | None:
         return self.caps.get(key)
 
+    def kind(self, key: str) -> str | None:
+        """What a source is captured as now: "system" (the device's loopback), "mic", "app" (a program's own sound),
+        "mix" (programs mixed here), "notme" (all but Hindsight); None while it isn't."""
+        if self.caps.get(key) is None:
+            return None
+        return (self._opened_for.get(key) or (None,))[0]
+
+    # ---- a program's own sound in time with the PC's
+    def lag(self, key: str) -> float:
+        """How much later than it was heard process loopback's stamps put a program's sound, against the PC's sound
+        from the device: Windows stamps the device's sound as it's played and a program's own as it's handed over,
+        about one of its 10 ms periods later (measured 10–12 ms; a program's track was that late in every clip).
+        Measured for each program while both are captured (_measure), else as measured for any, or last time."""
+        v = self._lag_by.get(key)
+        return self._lag_all if v is None else v
+
+    def programs_apart(self) -> bool:
+        """A program's own sound is captured now (the game's or a program's track)."""
+        return any(cap is not None and (self._opened_for.get(k) or ("",))[0] == "app" for k, cap in list(self.caps.items()))
+
+    def tap(self, key: str, when: float, data: bytes, cap):
+        """A block of sound as captured (when: where its stamps put it), kept a few seconds for measuring lag()."""
+        if not (cap.is_float and cap.bits == 32 and cap.rate == 48000):
+            return
+        with self._tap_lock:
+            q = self._taps.setdefault(key, collections.deque())
+            q.append((when, data, cap.channels, self._opened_for.get(key)))
+            while q and q[0][0] < when - 3.0:
+                q.popleft()
+            if self._aligner is None:
+                self._aligner = threading.Thread(target=self._aligning, daemon=True, name="align")
+                self._aligner.start()
+
+    def _aligning(self):
+        import numpy as np          # (only while recording with programs' tracks: not at start)
+        idle = 0
+        while idle < 5:
+            time.sleep(2.0)
+            try:
+                self._measure(np)
+            except Exception:       # noqa: BLE001 - a measurement missed; the last one stands
+                pass
+            now = time.perf_counter()
+            with self._tap_lock:
+                for k in [k for k, q in self._taps.items() if not q or now - q[-1][0] > 5.0]:
+                    del self._taps[k]
+                idle = 0 if self._taps else idle + 1
+                if idle >= 5:
+                    self._aligner = None
+
+    def _measure(self, np):
+        """Each program's sound found in the PC's (the last 2 s of both, compared at every offset up to 80 ms): kept
+        when it's clearly there. Measured at 24 kHz (to 0.04 ms, far finer than needed), every 2 s until a program has
+        its 7 measurements, then every 10 s: the lag stays put while a capture is open."""
+        half = 24000
+        with self._tap_lock:
+            taps = {k: list(q) for k, q in self._taps.items()}
+        ref = [b for b in taps.get("system", ()) if b[3] and b[3][0] == "system"]
+        if len(ref) < 50:
+            return
+        start = ref[-1][0] - 2.02
+
+        def lay(blocks):
+            """The 2 s from start as one line at 24 kHz (both sides together, each pair of frames averaged)."""
+            out = np.zeros(2 * half)
+            for when, data, ch, _ in blocks:
+                x = np.frombuffer(data, dtype=np.float32)
+                x = x[: len(x) // (2 * ch) * 2 * ch].reshape(-1, 2 * ch).mean(axis=1)
+                i = int(round((when - start) * half))
+                a, b = max(0, i), min(len(out), i + len(x))
+                if b > a:
+                    out[a:b] = x[a - i:b - i]
+            return out
+
+        # offsets up to r either way: no wrap-around in a circular correlation as long as size ≥ length + r
+        r, size = int(0.08 * half), 1 << 16
+        now, ref_f = time.perf_counter(), None
+        for key, blocks in taps.items():
+            cur = self._opened_for.get(key)
+            if key == "system" or not cur or cur[0] != "app":
+                continue
+            was = self._lag_est.get(key)
+            if was is not None and was[0] == cur and len(was[1]) == was[1].maxlen and now - was[2] < 10.0:
+                continue
+            blocks = [b for b in blocks if b[3] == cur]
+            if len(blocks) < 50:
+                continue
+            b = lay(blocks)
+            if float(np.sqrt(np.mean(b * b))) < 0.003:          # quiet (under -50 dB): nothing to go by
+                continue
+            if ref_f is None:
+                ref_f = np.fft.rfft(lay(ref), size)
+            xc = np.fft.irfft(ref_f * np.conj(np.fft.rfft(b, size)), size)
+            near = np.concatenate([xc[:r + 1], xc[size - r:]])  # offsets 0…r, then −r…−1
+            i = int(np.argmax(near))
+            k = i if i <= r else i - (2 * r + 1)
+            peak = float(near[i])
+            sharp = peak / (float(np.median(np.abs(near))) + 1e-12)
+            gain = peak / (float(np.dot(b, b)) + 1e-12)
+            if sharp < 8 or not 0.2 < gain < 5:                 # not clearly the same sound
+                continue
+            if was is None or was[0] != cur:
+                was = (cur, collections.deque(maxlen=7), now)
+            was = self._lag_est[key] = (cur, was[1], now)
+            was[1].append(-k / half)            # the program's sound at n is PC sound's at n + k: late by −k
+        live = {k: v for k, v in self._lag_est.items() if v[1] and self._opened_for.get(k) == v[0]}
+        self._lag_by = {k: float(np.median(list(d))) for k, (_, d, _) in live.items()}
+        every = [x for _, d, _ in self._lag_est.values() for x in d]
+        if every:
+            self._lag_all = self._lag_learned = float(np.median(every))
+
     def levels(self) -> dict:
         out = {}
         for key, cap in list(self.caps.items()):
@@ -667,39 +801,92 @@ class AudioHub:
             self.caps.clear()
 
 
-class Feed(threading.Thread):
-    """Reads one capture and writes it into FFmpeg's pipe, every block where its recording time says it belongs."""
+class Feed:
+    """One sound track of a recording: its capture read and written into FFmpeg's pipe, every block where its recording
+    time says it belongs. The work is the native sound pump's (native/egcore, sound/pump.rs: a thread of its own for
+    each track, reading, putting in place, filtering and writing with no Python between blocks); this says what it
+    should do (Feeds, a few times a second), and the microphone's gate the moment it changes. Its comments say why
+    each step is as it is."""
 
     def __init__(self, hub: AudioHub, key: str, pipe: Pipe, t0: float, fmt: tuple, settings, gate=None):
-        super().__init__(daemon=True, name=f"feed-{key}")
         self.hub, self.key, self.pipe, self.t0, self.s = hub, key, pipe, t0, settings
-        self.gate = gate                # the microphone: False while it's turned off by its key, or push to talk is up
+        # the microphone: (0 heard, 1 not, 2 heard until a moment on the performance counter), from the mute key and
+        # push to talk
+        self.gate = gate
         self.rate, self.channels, self.bits, self.is_float, self.align = fmt
         self.stop_flag = False
-        self.pos = 0                    # frames written
-        self.padded = self.dropped = 0
-        self.gaps = self.cuts = 0          # how often silence was put in / sound was dropped
-        self.chan = 0
-        self._chan_check = 0.0
         self.slot = int(key[5:]) if key.startswith("slot:") else None
-        self._heard_at = 0.0
+        self.faulted = False
+        # tell() and stop() one at a time: a tell() under way when it stops would open the playback again after
+        # stop() closed it (and nothing would close it then)
+        self._lock = threading.Lock()
+        self.n = 0                                  # the native feed
+        self._sent = None                           # what it was last told
+        self._heard_n = 0
+        self._stats = (ctypes.c_int64 * 8)()
+        self._heard = ctypes.c_double(0.0)
+        self._tap = None                            # a buffer for its blocks kept for measuring lag
         self._mon: audio.Monitor | None = None      # the microphone played back (Settings › Sound)
         self._mon_retry = 0.0
         self.fx: audio.Fx | None = None             # its filters (egrec/filters.py), while it has any
         self.fx_source: str | None = None           # whose filters: its own, or the program's in its track
         self._fx_every = None                       # the settings' filters they were made from (a change: a new one)
 
-    def _zeros(self, frames: int) -> bool:
-        while frames > 0 and not self.stop_flag:
-            n = min(frames, self.rate // 2)
-            if not self.pipe.write(b"\x00" * (n * self.align)):
-                return False
-            self.pos += n
-            self.padded += n
-            frames -= n
-        return True
+    # what it has done, for feeds.log
+    def _stat(self, i: int) -> int:
+        lib = egcore.lib()
+        if self.n and lib is not None:
+            lib.egs_feed_stats(self.n, self._stats, ctypes.byref(self._heard))
+        return self._stats[i]
+
+    pos = property(lambda self: self._stat(0))          # frames written
+    padded = property(lambda self: self._stat(1))       # frames of silence put in
+    dropped = property(lambda self: self._stat(2))
+    gaps = property(lambda self: self._stat(3))         # how often silence was put in / sound was dropped
+    cuts = property(lambda self: self._stat(4))
+
+    def start(self):
+        """Hands the pipe to its native feed, which waits for FFmpeg to open it."""
+        lib = egcore.lib()
+        h = self.pipe.take()
+        if lib is None or h is None:
+            self.pipe.give_back(h)
+            return
+        self.n = lib.egs_feed_new(h, self.t0, self.rate, self.channels, self.bits, 1 if self.is_float else 0, self.align)
+        if not self.n:
+            self.pipe.give_back(h)              # FFmpeg sees this track end: the recording goes on without it
+            self.pipe.close()
+            return
+        self.tell()
+        Feeds.add(self)
+
+    def stop(self):
+        Feeds.remove(self)
+        with self._lock:
+            self.stop_flag = True
+            lib = egcore.lib()
+            if self.n and lib is not None:
+                lib.egs_feed_stop(self.n)
+            self.pipe.unblock()
+            self.pipe.close()                   # (only if it was never handed over)
+            # the playback and filters are closed under the native feed: the library refuses a handle once it's
+            # closed, and waits for a call on it under way first
+            if self._mon is not None:
+                self._mon.close()
+                self._mon = None
+            if self.fx is not None:
+                self.fx.close()
+
+    def __del__(self):
+        lib = egcore.lib()
+        if self.n and lib is not None:
+            try:
+                lib.egs_feed_free(self.n)
+            except Exception:                   # noqa: BLE001 - at exit
+                pass
 
     def _gain(self) -> float:
+        """Its volume, the microphone's gate left out (that's push_gate's)."""
         if self.slot is not None:
             return self.hub.slot_gain(self.slot)
         if self.key in ("mic2", "card"):
@@ -710,9 +897,19 @@ class Feed(threading.Thread):
             return 0.0 if self.s["system_muted"] else 1.0
         if self.key == "system":
             return 0.0 if not self.s["system_audio"] or self.s["system_muted"] else self.s["system_volume"] / 100.0
-        if not self.s["mic"] or (self.gate is not None and not self.gate()):
+        if not self.s["mic"]:
             return 0.0
         return self.s["mic_volume"] / 100.0
+
+    def _gate(self) -> tuple[int, float]:
+        return self.gate() if self.gate is not None else (0, 0.0)
+
+    def push_gate(self):
+        """The microphone's gate, now: the mute key and push to talk act at once, not at the next tell()."""
+        lib = egcore.lib()
+        if self.n and lib is not None and self.gate is not None:
+            mode, until = self.gate()
+            lib.egs_feed_gate(self.n, mode, until)
 
     def _filters(self) -> audio.Fx | None:
         """Its filters, as the settings have them now (changed while it runs: nothing restarts), or None."""
@@ -731,29 +928,12 @@ class Feed(threading.Thread):
                 self.fx.set(spec)
         return self.fx if self.fx is not None and self.fx.spec else None
 
-    def _channel(self, cap: audio.Capture) -> int:
-        """Microphone: 1 = use the left side for both, 2 = the right; "auto" looks for a side that stays silent."""
-        if self.key != "mic" or cap.channels < 2:
+    def _channel(self, cap) -> int:
+        """Microphone: 1 = use the left side for both, 2 = the right; 3 ("auto"): the feed looks for a side that stays
+        silent."""
+        if self.key != "mic" or cap is None or cap.channels < 2:
             return 0
-        mode = self.s["mic_channel"]
-        if mode == "left":
-            return 1
-        if mode == "right":
-            return 2
-        if mode == "both":
-            return 0
-        now = time.monotonic()
-        if now - self._chan_check > 1.0:
-            self._chan_check = now
-            m = cap.meter()
-            l, r = m.rms
-            if l > -75 and r < -110:
-                self.chan = 1
-            elif r > -75 and l < -110:
-                self.chan = 2
-            elif l > -110 and r > -110:
-                self.chan = 0
-        return self.chan
+        return {"left": 1, "right": 2, "both": 0}.get(self.s["mic_channel"], 3)
 
     def _shift(self) -> float:
         """Settings › Sound › Timing: this source moved in time, in seconds (+ later). The game's and programs' tracks
@@ -765,9 +945,12 @@ class Feed(threading.Thread):
             return 0.0
         return max(-1000, min(1000, ms)) / 1000.0
 
-    def _hear(self, data: bytes, cap: audio.Capture):
+    def _monitor(self, cap) -> int:
         """Settings › Sound › Hear my microphone: the microphone as it goes in (volume, side, on or off), on Windows'
-        default output a moment later. The capture card's sound the same way (Settings › Capture card)."""
+        default output a moment later. The capture card's sound the same way (Settings › Capture card). The output's
+        handle for the native feed to write to, 0 for none."""
+        if self.key not in ("mic", "card") or cap is None:
+            return 0
         card = self.key == "card"
         want = bool(self.s["card_monitor"] if card else self.s["mic_monitor"])
         m = self._mon
@@ -781,92 +964,105 @@ class Feed(threading.Thread):
                 self._mon = m = audio.Monitor(cap.rate)
             except (audio.CaptureError, OSError):
                 self._mon_retry = time.monotonic() + 5.0
-        if m is not None:
-            try:
-                m.volume(1.0 if card else max(0, min(100, int(self.s["mic_monitor_volume"]))) / 100.0)
-            except (TypeError, ValueError):
-                pass
-            m.write(data, cap)
-
-    def run(self):
+        if m is None:
+            return 0
         try:
-            self._run()
-        finally:
-            if self._mon is not None:
-                self._mon.close()
-                self._mon = None
-            if self.fx is not None:
-                self.fx.close()
+            m.volume(1.0 if card else max(0, min(100, int(self.s["mic_monitor_volume"]))) / 100.0)
+        except (TypeError, ValueError):
+            pass
+        return m.handle
 
-    def _run(self):
-        if not self.pipe.connect() or self.stop_flag:
+    def tell(self):
+        """What the native feed should do now (a few times a second), and what it found: blocks kept for measuring
+        programs' lag go to the hub, and when a program's track had sound."""
+        with self._lock:
+            if not self.stop_flag:
+                self._tell()
+
+    def _tell(self):
+        lib = egcore.lib()
+        if not self.n or lib is None:
             return
-        first_block = True
-        late = 0
-        while not self.stop_flag:
-            cap = self.hub.get(self.key)
-            fits = cap is not None and (cap.rate, cap.channels, cap.bits, cap.is_float) == (self.rate, self.channels, self.bits,
-                                                                                          self.is_float)
-            data, first = (cap.read() if fits else (b"", 0))
-            n = len(data) // self.align
-            fx = self._filters()
-            if (fx.late if fx else 0) != late:
-                late = fx.late if fx else 0
-                first_block = True              # noise suppression put on or taken off: back in time at once
-            if n:
-                pf, pt, started, _ = cap.clock()
-                if pt <= 0:
-                    # no packet yet (the PC's sound while nothing has played since it opened): the capture makes the
-                    # silence itself, in real time from when it started
-                    pf, pt = 0, started
-                # when the first frame of this block was recorded (moved as chosen in Settings › Sound › Timing; noise
-                # suppression gives it out a little late, so it goes back where it was heard)
-                when = pt + (first - pf) / self.rate + self._shift() - (fx.late / self.rate if fx else 0)
-                ideal = round((when - self.t0) * self.rate)
-                diff = ideal - self.pos
-                tol = 0 if first_block else int(TOLERANCE * self.rate)
-                first_block = False
-                if diff > tol:                                   # a gap: silence where nothing was heard
-                    self.gaps += 1
-                    if not self._zeros(diff):
-                        return
-                elif diff < -tol:                                # too early (before T0, or drifted): drop the excess
-                    self.cuts += 1
-                    drop = min(n, -diff)
-                    data = data[drop * self.align:]
-                    n -= drop
-                    self.dropped += drop
-                    first_block = drop < -diff                   # more than this block: the rest from the next
-                if n:
-                    if fx is not None:              # the filters before the volume, as on a mixer
-                        data = audio.process(data, cap, 1.0, self._channel(cap))
-                        data = fx.run(data, cap.channels, cap.bits, cap.is_float)
-                        data = audio.process(data, cap, self._gain(), 0)
-                    else:
-                        data = audio.process(data, cap, self._gain(), self._channel(cap))
-                    if self.key in ("mic", "card"):
-                        self._hear(data, cap)
-                    if self.slot is not None and when - self._heard_at >= 0.5 and _loud(data):
-                        self._heard_at = when
-                        self.hub.mark_heard(self.slot, when)
-                    if not self.pipe.write(data):
-                        return
-                    self.pos += n
-            else:
-                # nothing came (device gone or not open): keep time with silence, close behind the clock and in small
-                # steps. FFmpeg holds the picture back while any sound track lags (by more than 0.1 s), so silence put
-                # in 0.2 s lumps, 0.1 s late, made the picture jerk five times a second.
-                behind = round((time.perf_counter() - self.t0 - 0.03) * self.rate) - self.pos
-                if behind > self.rate * 0.01 and (cap is None or not fits or cap.status()["lost"]):
-                    if not self._zeros(behind):
-                        return
-                    first_block = True
-                time.sleep(0.01)
-        self.pipe.close()
+        cap = self.hub.get(self.key)
+        fits = cap is not None and (cap.rate, cap.channels, cap.bits, cap.is_float) == (self.rate, self.channels,
+                                                                                         self.bits, self.is_float)
+        mix = fits and isinstance(cap, audio.AppMix)
+        if mix:
+            cap.refresh()                       # the programs' volumes and filters as they're set now
+        source = (cap.native if mix else cap.handle) if fits else 0
+        fx = self._filters()
+        kind = self.hub.kind(self.key) if fits else None
+        tap = bool(fits and (kind == "app" or (kind == "system" and self.hub.programs_apart()))
+                   and cap.is_float and cap.bits == 32 and cap.rate == 48000)
+        mode, until = self._gate()
+        ints = (source or 0, int(mix), int(fits), int(kind in GAPPY), int(tap), mode, self._channel(cap) if fits else 0,
+                fx.h if fx is not None and fx.h else 0, fx.late if fx is not None else 0,
+                self._monitor(cap if fits else None), int(self.slot is not None))
+        reals = (self.hub.lag(self.key) if kind in APP_TIMED else 0.0, self._shift(), self._gain(), until,
+                 # between reads while sound comes: two of Windows' 10 ms packets at a time; the microphone and the
+                 # capture card every packet (push to talk cuts as close as it can; hearing yourself comes back no
+                 # later than it must)
+                 0.01 if self.key in ("mic", "mic2", "card") else 0.02)
+        if (ints, reals) != self._sent:
+            self._sent = (ints, reals)
+            lib.egs_feed_set(self.n, (ctypes.c_int64 * 11)(*ints), (ctypes.c_double * 5)(*reals))
+        while True:                             # blocks kept for measuring lag (AudioHub.tap)
+            if self._tap is None:
+                self._tap = ctypes.create_string_buffer(1 << 16)
+            when, src = ctypes.c_double(0.0), ctypes.c_size_t(0)
+            got = lib.egs_feed_tap(self.n, self._tap, len(self._tap), ctypes.byref(when), ctypes.byref(src))
+            if got < 0:
+                self._tap = ctypes.create_string_buffer(-got)
+                continue
+            if not got:
+                break
+            if cap is not None and src.value == source:     # (not one from a capture since closed)
+                self.hub.tap(self.key, when.value, ctypes.string_at(self._tap, got), cap)
+        if self.slot is not None:
+            lib.egs_feed_stats(self.n, self._stats, ctypes.byref(self._heard))
+            if self._stats[6] != self._heard_n:
+                self._heard_n = self._stats[6]
+                self.hub.mark_heard(self.slot, self._heard.value)
 
-    def stop(self):
-        self.stop_flag = True
-        self.pipe.unblock()
+
+class Feeds:
+    """One thread for every recording's feeds: tells each what to do, 10 times a second, while there are any (the
+    microphone's gate goes at once: Feed.push_gate)."""
+    _feeds: list[Feed] = []
+    _lock = threading.Lock()
+    _thread: threading.Thread | None = None
+    EVERY = 0.1
+
+    @classmethod
+    def add(cls, f: Feed):
+        with cls._lock:
+            cls._feeds.append(f)
+            if cls._thread is None or not cls._thread.is_alive():
+                cls._thread = threading.Thread(target=cls._run, daemon=True, name="feeds")
+                cls._thread.start()
+
+    @classmethod
+    def remove(cls, f: Feed):
+        with cls._lock:
+            if f in cls._feeds:
+                cls._feeds.remove(f)
+
+    @classmethod
+    def _run(cls):
+        while True:
+            time.sleep(cls.EVERY)
+            with cls._lock:
+                feeds = list(cls._feeds)
+                if not feeds:
+                    cls._thread = None
+                    return
+            for f in feeds:
+                try:
+                    f.tell()
+                except Exception as e:          # noqa: BLE001 - one feed's trouble isn't the others'
+                    if not f.faulted:           # (written once: it would come again 10 times a second)
+                        f.faulted = True
+                        crashlog.fault(type(e), e, e.__traceback__, f" in the sound feed {f.key}")
 
 
 # ---------------------------------------------------------------- one run of FFmpeg
@@ -895,6 +1091,7 @@ class Session:
     source_name: str = ""
     encoder: str = ""
     size: tuple[int, int] = (0, 0)
+    covers: list = field(default_factory=list)       # covers.Area: its graphs cover chosen windows
     tracks: list = field(default_factory=list)
     started: float = 0.0
     ticks: int = 0
@@ -939,6 +1136,8 @@ class Engine(QObject):
         self._game_checked = (0, 0.0)            # the last window in front looked at, and when
         self._window_hwnd = 0                   # the window being captured (window capture, or the game's)
         self._game_window = 0                   # leave out overlays: the game's window on the captured screen
+        self._cover_progs: list = []             # the programs the capture being made covers (Hide windows)
+        self._covers_sess = None                 # the capture whose covers are being moved
         self.session: Session | None = None
         self.replay_active = False
         self.replay_starting = False
@@ -952,6 +1151,7 @@ class Engine(QObject):
         self._play_gone = 0.0                   # when the game closed
         self.record_started = 0.0
         self._rec_from = 0.0
+        self.inputs = None                      # the controller's command history (padlog.Log), when it's on
         self.stopping = False
         self.busy_text = ""
         self._monitor = False
@@ -1386,7 +1586,7 @@ class Engine(QObject):
         return sw, sh, x, y
 
     def _compose(self, mons: list, layout: str, W: int, H: int, tiles: list, fps: int, cursor: int, in_use: int,
-                 prefix: str = "s", setpts: str = "") -> tuple[list[str], str, str, int]:
+                 prefix: str = "s", setpts: str = "", areas: list | None = None) -> tuple[list[str], str, str, int]:
         """The processor's way to put every screen in one picture: (a graph for each screen, the joining chain, the
         selector kind, inputs to it).
 
@@ -1419,13 +1619,20 @@ class Engine(QObject):
         def cap(m, w, h, label: str, to_yuv: bool = False, also: str = "") -> str:
             """One screen's graph: the screen at w x h (shrunk to fit and centred when its shape differs), out as
             [label]; also: the same picture as a second output (not copied)."""
+            desk = (m.x, m.y, m.x + m.width, m.y + m.height)
             if m.adapter == 0:
                 src = (f"ddagrab=output_idx={m.output}:framerate={grab}:draw_mouse={cursor}{clock}{thin}"
                        f",hwdownload,format=bgra")
+                if areas is not None:
+                    src += self._cover_chain(desk, (0, 0, m.width, m.height), (m.width, m.height), areas)
                 chain = fit(m.width, m.height, w, h, to_yuv)
             else:                                   # Windows Graphics Capture gives it at w x h already
                 src = (f"gfxcapture=hmonitor={m.hmonitor}:max_framerate={grab}:capture_cursor={cursor}:capture_border=0"
                        f":width={w}:height={h}:resize_mode=scale_aspect{clock}{thin},hwdownload,format=bgra")
+                if areas is not None:
+                    k = min(w / m.width, h / m.height)
+                    pw, ph = m.width * k, m.height * k
+                    src += self._cover_chain(desk, ((w - pw) / 2, (h - ph) / 2, pw, ph), (w, h), areas)
                 chain = f",scale={yuv}" if to_yuv else ""
             if also:
                 return f"{src}{chain},split=2[{label}][{also}]"
@@ -1537,20 +1744,34 @@ class Engine(QObject):
         to_sw = f",scale=out_color_matrix=bt709:out_range=tv,format={self._sw_format()}{SW_TAGS}[v]"
         if s["source"] == "card":
             return self._card_plan(fps, codec, setpts, rate, cam, cam_index, to_sw, cam_setpts)
+        self._cover_progs = covers.programs(s) if s["source"] in ("screen", "screens", "region") else []
+        if self._cover_progs and not covers.available():
+            self._tell_once("covers", tr("Windows can't be hidden: bin\\egcore.dll is missing. Install Hindsight again."), "bad")
+            self._cover_progs = []
         if s["source"] == "screens":
             mons = sources.monitors()
             if len(mons) >= 2:
                 return self._screens_plan(mons, fps, enc, codec, setpts, rate, cam, cam_index, to_sw, cam_setpts)
             self._tell_once("one-screen", tr("Only one screen is connected, so it's recorded on its own."))
-        cpu = bool(cam)
+        cpu = bool(cam) or bool(self._cover_progs)
         src = self._source(fps, enc, cpu)
         if src is None:
             return None
         src_filter, name, size = src
+        areas: list = []
+        cover = ""
+        if self._cover_progs and not src_filter.startswith("gfxcapture=hwnd"):   # a window alone shows no other window
+            desk = self._captured_desk()
+            if desk is not None:
+                cover = self._cover_chain(desk, (0, 0, *size), size, areas)
         scale = f",scale={size[0]}:{size[1]}" if src_filter.startswith("ddagrab") and self._opt("resolution") != "native" \
             else ""
         # HDR: the screen as Windows shows it in HDR, 10 bits, BT.2020 with the PQ curve
-        if s["hdr"] and s["source"] != "window" and not self._game_window and src_filter.startswith(("ddagrab", "gfxcapture")):
+        if s["hdr"] and areas:
+            self._tell_once("hdr-covers", tr("Recorded in SDR while windows are hidden: the covers can't be drawn on an HDR "
+                                         "picture."), "info")
+        if s["hdr"] and not areas and s["source"] != "window" and not self._game_window \
+                and src_filter.startswith(("ddagrab", "gfxcapture")):
             mons = sources.monitors()
             m = mons[min(int(s["monitor"]), len(mons) - 1)] if mons else None
             part = ""
@@ -1580,9 +1801,12 @@ class Engine(QObject):
                     return VideoPlan([chain], name, size, hc, "hdr")
         if cam:
             inputs, cam_lines, overlay = self._camera_parts(cam, cam_index, size, cam_setpts)
-            main = f"{src_filter},{setpts}{rate},hwdownload,format=bgra{scale}[main]"     # on the clock as grabbed
+            main = f"{src_filter},{setpts}{rate},hwdownload,format=bgra{scale}{cover}[main]"     # on the clock as grabbed
             return VideoPlan([main, *cam_lines, f"[main][cam]{overlay}{to_sw}"], name, size, codec, "sw",
-                             inputs=inputs, cam=cam)
+                             inputs=inputs, cam=cam, covers=areas)
+        if areas:                                   # the covers are drawn on the processor, as the camera is
+            return VideoPlan([f"{src_filter},{setpts}{rate},hwdownload,format=bgra{scale}{cover}{to_sw}"], name, size,
+                             codec, "sw", covers=areas)
         tail = ""
         if enc.feed == "qsv":
             tail = ",hwmap=derive_device=qsv,format=qsv"
@@ -1638,7 +1862,7 @@ class Engine(QObject):
         in_use = self._screen_in_use(mons)
         n = len(mons)
         same = all((m.width, m.height) == (W, H) and m.adapter == 0 for m in mons)
-        if layout == "follow" and enc.key == "nvenc" and not cam and same:
+        if layout == "follow" and enc.key == "nvenc" and not cam and same and not self._cover_progs:
             parts = [f"ddagrab=output_idx={m.output}:framerate={_grab_rate(fps)}:draw_mouse={cursor},{setpts}{rate}[s{i}]"
                      for i, m in enumerate(mons)]           # each screen on the session's clock as it is grabbed
             ins = "".join(f"[s{i}]" for i in range(n))
@@ -1646,11 +1870,13 @@ class Engine(QObject):
             return VideoPlan([line], "Screens", (W, H), codec, "", pre=["-init_hw_device", "d3d11va=hs",
                                                                          "-filter_hw_device", "hs"],
                              selector="follow", sel_inputs=n, sel_map=str(in_use), screens=mons, parts=parts)
-        parts, chain, selector, k = self._compose(mons, layout, W, H, tiles, fps, cursor, in_use, setpts=setpts)
+        areas = [] if self._cover_progs else None
+        parts, chain, selector, k = self._compose(mons, layout, W, H, tiles, fps, cursor, in_use, setpts=setpts,
+                                                  areas=areas)
         sel_map = str(in_use) if selector == "follow" else (
             f"{in_use} {next(j for j in range(n) if j != in_use)}" if selector == "pip" else "")
         plan = VideoPlan([], "Screens", (W, H), codec, "sw", selector=selector, sel_inputs=k, sel_map=sel_map,
-                         screens=mons, parts=parts)
+                         screens=mons, parts=parts, covers=areas or [])
         if cam:
             inputs, cam_lines, overlay = self._camera_parts(cam, cam_index, (W, H), cam_setpts)
             plan.graph += [f"{chain}{rate}[main]", *cam_lines, f"[main][cam]{overlay}{to_sw}"]
@@ -1663,6 +1889,7 @@ class Engine(QObject):
     def toggle_mute(self):
         muted = not self.s["mic_muted"]
         self.s.set("mic_muted", muted)
+        self._push_gate()
         self.notice.emit(tr("Microphone off") if muted else tr("Microphone on"), "info", "")
         self.stateChanged.emit()
 
@@ -1673,6 +1900,22 @@ class Engine(QObject):
         if self.s["ptt"] and self.s["ptt_key"]:
             return time.monotonic() < self._ptt_until
         return True
+
+    def _mic_gate_state(self) -> tuple[int, float]:
+        """The microphone's gate for its native feed: (0, _) heard, (1, _) not, (2, until) heard until that moment on
+        the performance counter (push to talk: the key's release time, so it closes on time between looks)."""
+        if self.s["mic_muted"]:
+            return 1, 0.0
+        if self.s["ptt"] and self.s["ptt_key"]:
+            return 2, time.perf_counter() + (self._ptt_until - time.monotonic())
+        return 0, 0.0
+
+    def _push_gate(self):
+        """The microphone's gate to its feed at once (the mute key, push to talk)."""
+        sess = self.session
+        for f in list(sess.feeds) if sess is not None else []:
+            if f.key == "mic":
+                f.push_gate()
 
     def ptt_held(self) -> bool:
         return bool(self.s["ptt"] and self.s["ptt_key"]) and time.monotonic() < self._ptt_until
@@ -1688,8 +1931,31 @@ class Engine(QObject):
         from . import hotkeys
         if hotkeys.is_down(self.s["ptt_key"]):
             self._ptt_until = time.monotonic() + max(0, int(self.s["ptt_release"] or 0)) / 1000.0
+            self._push_gate()
 
     # ---------------------------------------------------------------- the session
+    def _captured_desk(self) -> tuple[int, int, int, int] | None:
+        """The part of the desktop one screen's (or a part's) recording shows: left, top, right, bottom."""
+        mons = sources.monitors()
+        if self.s["source"] == "region":
+            r = self.region(mons)
+            if r is None:
+                return None
+            m, left, top, w, h = r
+            return m.x + left, m.y + top, m.x + left + w, m.y + top + h
+        if not mons:
+            return None
+        m = mons[min(int(self.s["monitor"]), len(mons) - 1)]
+        return m.x, m.y, m.x + m.width, m.y + m.height
+
+    def _cover_chain(self, desk: tuple, frame: tuple, size: tuple, areas: list) -> str:
+        """The covers for one graph's picture (BGRA on the processor, size), those over a chosen window now already
+        on (so the first frame is covered); its area goes in areas, to be followed once FFmpeg runs."""
+        a = covers.Area(desk, frame, size)
+        covers.plan(self._cover_progs, [a])
+        areas.append(a)
+        return "," + a.chain()
+
     def _source(self, fps: int, enc: encoders.Encoder, cpu: bool = False) -> tuple[str, str, tuple[int, int]] | None:
         """(the source filter, a name for files, its size) or None with a notice. cpu: the frames go to the processor
         (then the screen is scaled there, not by Windows Graphics Capture)."""
@@ -1895,7 +2161,7 @@ class Engine(QObject):
             rate, channels = fmt[0], fmt[1]
             sound[key] = (fmt, ff)
             pipe = Pipe(f"egrec-{os.getpid()}-{int(t0_qpc * 1000)}-{key}")
-            feeds.append(Feed(self.hub, key, pipe, t0_qpc, fmt, s, self._mic_gate if key == "mic" else None))
+            feeds.append(Feed(self.hub, key, pipe, t0_qpc, fmt, s, self._mic_gate_state if key == "mic" else None))
             inputs += ["-thread_queue_size", "4096", "-f", ff, "-ar", str(rate), "-ac", str(channels), "-i", pipe.name]
             chain = []
             if channels == 1:
@@ -2038,6 +2304,9 @@ class Engine(QObject):
             return False
         sess.feeds = feeds
         sess.started = time.monotonic()
+        if plan.covers and covers.start(self._cover_progs, plan.covers):
+            sess.covers = plan.covers
+            self._covers_sess = sess
         threading.Thread(target=self._read_errors, args=(sess,), daemon=True).start()
         threading.Thread(target=self._read_progress, args=(sess,), daemon=True).start()
         self.session = sess
@@ -2189,6 +2458,7 @@ class Engine(QObject):
         threading.Thread(target=work, daemon=True).start()
 
     def _session_ended(self, sess: Session, then):
+        self._covers_end(sess)
         self.hub.capturing = self.session is not None
         self.hub.ensure(self._audio_needed())
         if not self._audio_needed():
@@ -2430,6 +2700,7 @@ class Engine(QObject):
         self.session = None
         self.hub.capturing = False
         self._poll.stop()
+        self._covers_end(sess)
         for f in sess.feeds:
             f.stop()
         if sess.person is not None:
@@ -2591,10 +2862,20 @@ class Engine(QObject):
                                              "game_exe": c.get("game_exe", ""),
                                              **({"auto": c["auto"]} if c.get("auto") else {})})
 
+    def inputs_keep_from(self) -> float | None:
+        """The command history keeps everything from a recording's start (on time.perf_counter()'s clock)."""
+        sess = self.session
+        return sess.t0_qpc + self._rec_from - 1.0 if self.recording and sess is not None else None
+
     @staticmethod
     def _write_sidecar(out: Path, kind: str, meta: dict, segs: list[Segment]):
-        """Markers, track names and when it was made, beside the file (hidden), for the clips page."""
+        """Markers, track names and when it was made, beside the file (hidden), for the clips page; the controller's
+        changes in a file of their own (.inputs: the clips page never has to read them)."""
         meta.pop("keep", None)
+        inputs = meta.pop("_inputs", None)
+        if inputs:
+            from . import padlog
+            padlog.write(str(out), inputs)
         meta["created"] = time.time()
         meta["kind"] = kind
         meta["duration"] = sum(g.end - g.start for g in segs)        # pieces left out (a pause) aren't in the file
@@ -2633,6 +2914,13 @@ class Engine(QObject):
         pressed again and again queues its clips, and the drive writes one file at a time (each started its own
         FFmpeg before, and a few saves at once wrote several files, each twice, at the same moment)."""
         self._clip_tracks(sess, segs, meta)
+        if self.inputs is not None and not meta.get("sound_only") and not meta.get("recovered"):
+            try:
+                placed = self.inputs.place(segs)
+            except (OSError, ValueError, AttributeError):
+                placed = None
+            if placed:
+                meta["_inputs"] = placed
         names = self._paths(segs)
         self._pin(names)
         self._claimed.add(out)
@@ -3197,56 +3485,104 @@ class Engine(QObject):
         sess.markers.append(time.perf_counter())
         self.notice.emit(tr("Moment marked"), "good", "")
 
-    def screenshot(self):
-        s = self.s
-        out_dir = s.output_folder() / "Screenshots"
-        out_dir.mkdir(parents=True, exist_ok=True)
+    def _shot_name(self) -> str:
+        """A screenshot is named after the window in front (the game), as clips are."""
         fg = sources.foreground()
-        name = fg.title if fg and fg.title and _pid_of(fg.hwnd) != os.getpid() else "Screen"
-        out = unique(out_dir / f"{safe_name(name)} {time.strftime('%Y-%m-%d %H-%M-%S')}.png")
-        # Windows Graphics Capture first: the screen's duplication is usually in use by instant replay already, and
-        # Windows allows only so many of those at once
-        srcs = []
+        return fg.title if fg and fg.title and _pid_of(fg.hwnd) != os.getpid() else "Screen"
+
+    def screenshot(self):
+        """A picture of what's captured: the window chosen, or the screen (the one in use, for Every screen). Windows
+        Graphics Capture first: the screen's duplication is usually in use by instant replay already, and Windows
+        allows only so many of those at once."""
+        s = self.s
+        name = self._shot_name()
+        win, m = None, None
+        mons = sources.monitors()
         if s["source"] == "window":
-            w = sources.find_window(s["window_title"], s["window_exe"])
-            if w:
-                srcs.append(f"gfxcapture=hwnd={w.hwnd}:capture_cursor=0:capture_border=0")
+            win = sources.find_window(s["window_title"], s["window_exe"])
         else:
-            mons = sources.monitors()
             i = int(s["monitor"])
             if s["source"] == "screens" and len(mons) >= 2:
                 i = self._screen_in_use(mons)
             m = mons[min(i, len(mons) - 1)] if mons else None
-            if m:
-                srcs.append(f"gfxcapture=hmonitor={m.hmonitor}:capture_cursor=0:capture_border=0")
-                if m.adapter == 0:
-                    srcs.append(f"ddagrab=output_idx={m.output}:framerate=10:draw_mouse=0")
-        if not srcs:
+        if win is None and m is None:
             self.notice.emit(tr("There's nothing to take a picture of."), "warn", "")
+            return
+        on = mons[sources.monitor_index_of(win.hwnd, mons)] if win and sources.monitor_index_of(win.hwnd, mons) >= 0 \
+            else None
+
+        progs = covers.programs(s)
+        if win is not None and progs and os.path.basename(win.exe).lower() in progs:
+            self.notice.emit(tr("That window is one you've chosen to hide, so no picture was taken."), "warn", "")
             return
 
         def work():
-            ok = False
-            for src in srcs:
-                args = [paths.ffmpeg(), "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-filter_complex",
-                        f"{src},hwdownload,format=bgra", "-frames:v", "1", "-update", "1", "-pix_fmt", "rgb24", str(out)]
-                try:
-                    r = subprocess.run(args, capture_output=True, creationflags=paths.no_window(), timeout=15)
-                    ok = r.returncode == 0 and out.exists() and out.stat().st_size > 0
-                except (OSError, subprocess.TimeoutExpired):
-                    ok = False
-                if ok:
-                    break
-
-            def back():
-                if ok:
-                    self.notice.emit(tr("Screenshot saved"), "good", str(out))
-                    self.saved.emit(str(out), "screenshot")
-                else:
-                    self.notice.emit(tr("The screenshot couldn't be taken."), "bad", "")
-            self._done.emit(back)
+            from . import shots
+            if win is not None:
+                hdr = on is not None and sources.hdr_on(on)
+                img = shots.grab_window(win.hwnd, hdr, sources.sdr_white(on) if hdr else 0.0)
+            else:
+                img = shots.grab_monitor(m)
+                if img is not None and progs:
+                    img = covers.cover_image(img, progs, (m.x, m.y), img.width() / max(1, m.width))
+            self._keep_picture(img, name)
 
         threading.Thread(target=work, daemon=True).start()
+
+    def freeze(self, then):
+        """Every screen's picture at once, for drawing a part on while the screens hold still:
+        then({HMONITOR: QImage}, the name for the file), on the GUI thread; {} when none could be taken."""
+        name = self._shot_name()
+        mons = sources.monitors()
+
+        def work():
+            from . import shots
+            pics: dict[str, object] = {}
+
+            progs = covers.programs(self.s)
+
+            def one(m):
+                img = shots.grab_monitor(m)
+                if img is not None:
+                    if progs:
+                        img = covers.cover_image(img, progs, (m.x, m.y), img.width() / max(1, m.width))
+                    pics[m.hmonitor] = img
+            ts = [threading.Thread(target=one, args=(m,), daemon=True) for m in mons]
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join(20)
+            self._done.emit(lambda: then(dict(pics), name))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def save_picture(self, img, name: str):
+        """A picture already taken (a part of a frozen screen): saved and copied as screenshots are."""
+        threading.Thread(target=self._keep_picture, args=(img, name), daemon=True).start()
+
+    def _keep_picture(self, img, name: str):
+        """On a worker thread: the picture into Screenshots, then said on the GUI thread (and copied there)."""
+        from . import shots
+        ok, out = False, None
+        if img is not None and not img.isNull():
+            try:
+                out_dir = self.s.output_folder() / "Screenshots"
+                out_dir.mkdir(parents=True, exist_ok=True)
+                out = unique(out_dir / f"{safe_name(name)} {time.strftime('%Y-%m-%d %H-%M-%S')}.png")
+                ok = shots.save(img, out)
+            except OSError:
+                ok = False
+
+        def back():
+            if not ok:
+                self.notice.emit(tr("The screenshot couldn't be taken."), "bad", "")
+                return
+            copied = bool(self.s["screenshot_copy"])
+            if copied:
+                shots.to_clipboard(img)
+            self.notice.emit(tr("Screenshot saved and copied") if copied else tr("Screenshot saved"), "good", str(out))
+            self.saved.emit(str(out), "screenshot")
+        self._done.emit(back)
 
     # ---------------------------------------------------------------- settings that change what's captured
     def _setting_changed(self, key: str):
@@ -3270,6 +3606,9 @@ class Engine(QObject):
             self._profile_check()
         if key.startswith("auto_clip"):
             self._loud_update()
+        if key in ("cover_on", "cover_programs"):
+            self._covers_changed()
+            return
         restart = key in RESTARTS
         if key in ("encoder", "codec", "quality"):
             self._shown_format()
@@ -3402,9 +3741,37 @@ class Engine(QObject):
             why = tr("{words} can't be joined to what instant replay holds.", words=words[min(i, len(words) - 1)])
         return self.buffered_seconds(), why
 
+    def _covers_end(self, sess):
+        """The windows stop being followed when the capture whose covers they move has ended (not a newer one's)."""
+        if sess is not None and getattr(self, "_covers_sess", None) is sess:
+            covers.stop()
+            self._covers_sess = None
+
+    def _covers_changed(self):
+        """Hide windows switched, or its programs changed: the running capture's covers follow the new choice at
+        once; a capture without covers in its graph starts again with them (after a recording)."""
+        sess = self.session
+        if sess is None:
+            return
+        progs = covers.programs(self.s)
+        if sess.covers:
+            self._cover_progs = progs
+            covers.set_programs(progs)                  # none: every cover off
+            return
+        if not progs or self.s["source"] not in ("screen", "screens", "region"):
+            return
+        if self.recording or self._rec_waiting or self._pending_clips:
+            if not self._apply_later:
+                self._apply_later = True
+                if self.recording:
+                    self.notice.emit(tr("Windows are hidden from when this recording ends."), "warn", "")
+            return
+        self._restart()
+
     def shutdown(self):
         """Quitting: a running recording, and one stopped a moment ago, are saved first (synchronously)."""
         self.wait_for_joins()
+        covers.stop()
         sess = self.session
         waiting, self._rec_waiting = self._rec_waiting, []
         if sess is not None:

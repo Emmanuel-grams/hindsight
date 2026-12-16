@@ -60,8 +60,8 @@ class Keeper(QObject):
             if QFile.moveToTrash(i.path):
                 moved.append(i)
                 freed += i.size
-                side = i.path + ".json"
-                if os.path.exists(side):
+                from .library import notes_of
+                for side in notes_of(i.path):
                     QFile.moveToTrash(side)
                 self.library.remove(i.path)
         if not moved:

@@ -57,6 +57,8 @@ DEFAULTS = {
     "keys_corner": "bl",            # tl | tr | bl | br
     "game_only": False,             # leave out overlays: while a game fills the screen, record only the game's window
     "hide_from_capture": True,      # Hindsight's windows don't show up in recordings (nor in other programs' captures)
+    "cover_on": False,              # cover the programs below in recordings, instant replay and screenshots
+    "cover_programs": [],           # their file names: ["Discord.exe", "1Password.exe"] (matched in any case)
     # the preview
     "preview": True,                # on the Capture page
     "preview_fps": 120,             # 120 is about 25 ms behind the screen, 60 about 50, 30 about 85
@@ -139,14 +141,28 @@ DEFAULTS = {
     "storage_gb": 0,                # clips and recordings together stay under this; the oldest go to the Recycle Bin
     "storage_days": 0,              # and none is kept longer than this (0: no limit); starred ones always stay
     "name_pattern": "{source} {date} {time}",
+    "screenshot_copy": True,        # a screenshot is copied to the clipboard as well as saved
     # keys: hotkeys.ACTIONS (hotkey_save… work everywhere, key_… inside the window), added below
     # behaviour
     "close_to_tray": True,
+    "app_sound_lag_ms": 10.0,       # how late Windows' stamps put a program's own sound (AudioHub.lag), as last measured
+    "hide_clip": "capture",         # a clip open in the editor when the window is closed or minimized: stopped, and
+                                    # back to capture (the Capture page) | clips (the list), or stay (left as it is)
     "start_with_windows": False,
     "start_minimized": True,        # started with Windows: in the tray, no window (what the installer promises)
     "notify_overlay": True,
     "fps_counter": False,           # the frame-rate counter in a corner (egrec/fps.py)
     "fps_corner": "top_left",       # top_left | top_right | bottom_left | bottom_right
+    # the controller's command history (egrec/padlog.py, padview.py)
+    "inputs_on": False,             # every change of the controller kept with clips and recordings
+    "inputs_live": False,           # shown at the side of the screen while playing
+    "inputs_live_side": "left",     # left | right
+    "inputs_live_size": "m",        # s | m | l
+    "inputs_live_lines": 12,
+    "inputs_notation": "arrows",    # arrows | numbers (the 1–9 notation)
+    "inputs_set": "xbox",           # the buttons' built-in look: xbox | playstation | names
+    "inputs_looks": {},             # a button's own look: {"A": {"text": "LP"}} or {"LT": {"picture": "LT-ab12.png"}}
+    "inputs_pictures_dir": "",      # where button pictures were last chosen from
     "language": "",                 # "" the language of Windows | en | es | pt-BR | fr | de (from the next start)
     "notify_sound": True,
     # microphone page
@@ -184,6 +200,11 @@ DEFAULTS = {
     "editor_fold_hide": False,
     "editor_fold_logo": False,
     "editor_fold_captions": False,
+    "editor_fold_inputs": False,
+    "inputs_side": "left",          # the command history in a save: left | right
+    "inputs_size": "m",             # s | m | l
+    "inputs_lines": 12,
+    "inputs_counts": True,          # how many frames each line lasted
     "captions_burn": False,         # captions drawn on the picture, not a track viewers can turn off
     "editor_music_dir": "",         # where music under a clip was last chosen from
     "editor_lut_dir": "",           # where a colour look (.cube) was last chosen from

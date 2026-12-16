@@ -20,7 +20,7 @@ MAX_BYTES = 1 << 20
 NAME = "hindsight.log"
 
 on_fault = None                 # called once (from any thread) after the first fault is written: Hindsight says so
-_file = None                    # the open log; egcapture.dll writes into it on a hard crash (_last_chance)
+_file = None                    # the open log; egcore.dll writes into it on a hard crash (_last_chance)
 _lock = threading.Lock()
 _told = False
 
@@ -59,7 +59,7 @@ def fault(kind, value, tb, where: str = ""):
 
 
 def _last_chance(f) -> bool:
-    """A hard crash is written by egcapture.dll's handler for an exception nothing handled (egc_crash_log), not by
+    """A hard crash is written by egcore.dll's handler for an exception nothing handled (egc_crash_log), not by
     faulthandler.enable: on Windows that one is a first-chance handler, so it wrote every access violation that a driver
     or a shell extension raised and handled itself (the folder picker's, say) as fatal, reading every thread's stack
     while they ran. That read crashed Hindsight in python312.dll (2026-12-06, choosing a folder and saving a clip)."""
@@ -67,7 +67,7 @@ def _last_chance(f) -> bool:
         import ctypes
         import msvcrt
         from . import paths
-        fn = ctypes.CDLL(str(paths.bin_dir() / "egcapture.dll")).egc_crash_log
+        fn = ctypes.CDLL(str(paths.bin_dir() / "egcore.dll")).egc_crash_log
         fn.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
         fn.restype = ctypes.c_int
         api = ctypes.pythonapi

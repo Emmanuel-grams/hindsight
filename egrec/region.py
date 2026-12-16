@@ -6,7 +6,7 @@ The part is kept in Windows' pixels across the whole desktop ([x, y, width, heig
 records only that part (ddagrab or Windows Graphics Capture crop it on the graphics card)."""
 from __future__ import annotations
 
-from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, Qt, Signal
+from PySide6.QtCore import QObject, QPoint, QPointF, QRect, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QCursor, QFont, QGuiApplication, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QHBoxLayout, QWidget
 
@@ -26,6 +26,8 @@ class _Veil(QWidget):
     """One screen's veil, where the part is drawn."""
     done = Signal(object)          # the part in Windows' pixels (x, y, w, h), or None (left as it was)
     drawing = Signal(object)       # this veil has the part now: the others let theirs go
+    least = LEAST                  # the smallest part, in Windows' pixels
+    even = True                    # sizes kept even (video needs them)
 
     def __init__(self, screen, current: QRect | None):
         super().__init__(None, Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint |
@@ -71,8 +73,9 @@ class _Veil(QWidget):
     # ---------------------------------------------------------------- the part
     def _physical(self) -> tuple[int, int, int, int] | None:
         r = self.sel.normalized()
-        w, h = _even(r.width() * self.dpr), _even(r.height() * self.dpr)
-        if w < LEAST or h < LEAST:
+        w, h = r.width() * self.dpr, r.height() * self.dpr
+        w, h = (_even(w), _even(h)) if self.even else (round(w), round(h))
+        if w < self.least or h < self.least:
             return None
         return (self.origin.x() + round(r.x() * self.dpr), self.origin.y() + round(r.y() * self.dpr), w, h)
 
@@ -154,6 +157,7 @@ class _Veil(QWidget):
     def paintEvent(self, e):
         k = theme.tokens()
         p = QPainter(self)
+        self._backdrop(p)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         r = self.sel.normalized()
         veil = QPainterPath()
@@ -182,10 +186,16 @@ class _Veil(QWidget):
         p.setPen(QColor(255, 255, 255))
         p.drawText(box, Qt.AlignmentFlag.AlignCenter, text)
 
+    def _backdrop(self, p: QPainter):
+        """What's under the veil: the screen itself here (the veil is see-through)."""
+
+    def hint_text(self) -> str:
+        return tr("Drag over the part of the screen to record.   Esc: cancel")
+
     def _hint(self, p: QPainter, k):
         if not self.geometry().contains(QCursor.pos()) and len(QGuiApplication.screens()) > 1:
             return                                      # said on the screen with the pointer only
-        text = tr("Drag over the part of the screen to record.   Esc: cancel")
+        text = self.hint_text()
         f = QFont(self.font())
         f.setPointSizeF(11)
         p.setFont(f)
@@ -230,3 +240,89 @@ class RegionChooser(QWidget):
             v.close()
         self.veils = []
         self.chosen.emit(list(part) if part else None)
+
+
+class _SnipVeil(_Veil):
+    """A screen held still for a screenshot: its picture under the veil, and the part taken as soon as it's let go.
+    done(part) gives the part in the picture's own pixels."""
+    least = 4
+    even = False
+
+    def __init__(self, screen, picture):
+        super().__init__(screen, None)
+        self.picture = picture
+        self._pix = None
+
+    def _backdrop(self, p: QPainter):
+        if self._pix is None:                           # once: a pixmap at the screen's own pixels, drawn 1:1 after
+            from PySide6.QtGui import QPixmap
+            self._pix = QPixmap.fromImage(self.picture)
+            self._pix.setDevicePixelRatio(self.picture.width() / max(1, self.width()))
+        p.drawPixmap(0, 0, self._pix)
+
+    def hint_text(self) -> str:
+        return tr("Drag over the part to keep.   Esc: cancel")
+
+    def _place_bar(self):
+        self.bar.hide()                                 # nothing to confirm: letting go takes it
+
+    def _take(self):
+        r = self.sel.normalized()
+        if self._physical() is None:
+            return
+        fx, fy = self.picture.width() / max(1, self.width()), self.picture.height() / max(1, self.height())
+        part = QRect(round(r.x() * fx), round(r.y() * fy), max(1, round(r.width() * fx)), max(1, round(r.height() * fy)))
+        self.done.emit(part.intersected(self.picture.rect()))
+
+    def mouseReleaseEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton and self._start is not None and self._physical() is not None:
+            self._start = None
+            self._take()
+            return
+        super().mouseReleaseEvent(e)
+
+
+def hmonitor(screen) -> int:
+    """Windows' handle for a Qt screen (Qt names screens by their model, not as Windows does)."""
+    try:
+        return int(screen.nativeInterface().handle())
+    except (AttributeError, TypeError, RuntimeError):
+        return 0
+
+
+class SnipChooser(QObject):
+    """Every screen held still (its picture from Engine.freeze, by HMONITOR); chosen(HMONITOR, part) once a part is
+    let go, or chosen(0, None) on Esc."""
+    chosen = Signal(object, object)
+
+    def __init__(self, pictures: dict):
+        super().__init__()
+        self.veils = [_SnipVeil(s, pictures[hmonitor(s)]) for s in QGuiApplication.screens() if hmonitor(s) in pictures]
+        for v in self.veils:
+            v.done.connect(lambda part, v=v: self._done(v, part))
+            v.drawing.connect(self._drawing)
+
+    def start(self) -> bool:
+        if not self.veils:
+            return False
+        under = QGuiApplication.screenAt(QCursor.pos())
+        for v in self.veils:
+            v.show()
+            v.raise_()
+        for v in self.veils:
+            if v.screen_ is under:
+                v.activateWindow()
+                v.setFocus()
+        return True
+
+    def _drawing(self, veil):
+        for v in self.veils:
+            if v is not veil and not v.sel.isEmpty():
+                v.clear()
+
+    def _done(self, veil, part):
+        name = hmonitor(veil.screen_) if part is not None else 0
+        for v in self.veils:
+            v.close()
+        self.veils = []
+        self.chosen.emit(name, part)

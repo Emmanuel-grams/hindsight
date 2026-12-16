@@ -1,7 +1,9 @@
 # Sets up Hindsight for running from source:
 #   - creates .venv (Python 3.10+) and installs PySide6-Essentials, python-mpv, PyInstaller and ziglang
-#   - compiles egcapture.dll (the sound layer: WASAPI capture, meter, analysis) from native\egcapture.c with Zig, and
-#     egtimer.dll (Windows' 1 ms timer inside the recording FFmpeg, so the screen is grabbed on time) from native\egtimer.c
+#   - builds egcore.dll (Hindsight's native layer, in Rust: the sound - devices, captures, meters, filters, playback and
+#     the tracks fed to FFmpeg - the controller's inputs and the window covers) from native\egcore with cargo (Rust from
+#     https://rustup.rs; the stable-x86_64-pc-windows-gnu toolchain needs no Visual Studio), and compiles egtimer.dll
+#     (Windows' 1 ms timer inside the recording FFmpeg, so the screen is grabbed on time) from native\egtimer.c with Zig
 #   - downloads libmpv (shinchiro/mpv-winbuild-cmake) and FFmpeg (BtbN/FFmpeg-Builds, GPL shared) into .\bin, each checked
 #     against the SHA-256 GitHub publishes for it
 #   - and, the same way, whisper.cpp (captions, into .\bin\whisper); the noise model for voices (bd.rnnn, from
@@ -25,10 +27,13 @@ $python = "$root\.venv\Scripts\python.exe"
 & $python -m pip install -r "$root\requirements.txt"
 if ($LASTEXITCODE -ne 0) { throw "installing the Python packages failed" }
 
-Write-Host "Compiling egcapture.dll..."
-& $python -m ziglang cc -target x86_64-windows-gnu -O2 -s -shared -o "$bin\egcapture.dll" "$root\native\egcapture.c" -lole32
-if ($LASTEXITCODE -ne 0) { throw "compiling egcapture.dll failed" }
-Remove-Item "$bin\egcapture.lib", "$bin\egcapture.pdb" -ErrorAction SilentlyContinue
+Write-Host "Building egcore.dll (Rust)..."
+$cargo = (Get-Command cargo -ErrorAction SilentlyContinue).Source
+if (-not $cargo) { $cargo = "$env:USERPROFILE\.cargo\bin\cargo.exe" }
+if (-not (Test-Path $cargo)) { throw "Rust isn't installed: get it from https://rustup.rs, then run setup.ps1 again." }
+& $cargo build --release --manifest-path "$root\native\egcore\Cargo.toml"
+if ($LASTEXITCODE -ne 0) { throw "building egcore.dll failed" }
+Copy-Item "$root\native\egcore\target\release\egcore.dll" "$bin\egcore.dll" -Force
 Write-Host "Compiling egtimer.dll..."
 & $python -m ziglang cc -target x86_64-windows-gnu -O2 -s -shared -o "$bin\egtimer.dll" "$root\native\egtimer.c" -lwinmm
 if ($LASTEXITCODE -ne 0) { throw "compiling egtimer.dll failed" }

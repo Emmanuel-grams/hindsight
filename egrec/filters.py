@@ -1,6 +1,7 @@
 """Filters on each sound going in, like OBS's: noise suppression, a noise gate, a compressor and the rest, in a chain
 of the person's own for PC sound, each microphone, the capture card and each program. They run in the sound helper
-(native/egfx.h) as the sound is recorded, and change while it runs: nothing restarts, instant replay goes on.
+(egcore.dll, native/egcore/src/sound/fx.rs) as the sound is recorded, and change while it runs: nothing restarts,
+instant replay goes on.
 
 In Settings, "sound_filters": {source: [filter, ...]}, the source being "system", "mic", "mic2", "card" or
 "app:<program file, lower case>", a filter {"id", "kind", "name", "on", "values": {key: number}}."""

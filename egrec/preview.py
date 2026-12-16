@@ -6,13 +6,16 @@ captures, so the preview never shows itself.
 """
 from __future__ import annotations
 
+import ctypes
+import msvcrt
 import subprocess
 import threading
 
-from PySide6.QtCore import QEvent, QObject, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath
 from PySide6.QtWidgets import QWidget
 
+from . import audio
 from . import children
 from . import eg_theme as theme
 from . import paths
@@ -20,7 +23,6 @@ from .i18n import tr
 
 FPS = 120                     # the most; Settings › Video can make it 60 or 30. The preview is about 3 frames behind
 MOST = (1280, 720)            # the largest picture asked for; the preview is never shown bigger than a corner of the screen
-STEP = 160                    # sizes go in steps, so resizing a preview doesn't start the capture again for every pixel
 
 
 class Preview(QObject):
@@ -33,6 +35,7 @@ class Preview(QObject):
         super().__init__()
         self.engine, self.s = engine, settings
         self.image = QImage()
+        self.ratio = 16 / 9           # the shape of what's captured (width / height), once known
         self.message = ""
         self._viewers: dict[int, tuple[int, int]] = {}      # id(viewer) -> its size in device pixels
         self._proc: subprocess.Popen | None = None
@@ -87,17 +90,17 @@ class Preview(QObject):
             return
         kind, handle, sw, sh = t
         sw, sh = max(2, sw), max(2, sh)
+        self.ratio = sw / sh
         vw = max(w for w, h in self._viewers.values())
         vh = max(h for w, h in self._viewers.values())
-        shown = min(vw / sw, vh / sh) * sw                      # the picture's width in the largest preview
-        w = min(sw, MOST[0], -(-int(shown) // STEP) * STEP)
-        h = int(w * sh / sw) // 2 * 2
-        if h > MOST[1]:
-            h = MOST[1]
-            w = int(h * sw / sh)
-        w = max(2, w // 2 * 2)
+        # Exactly the size it's shown at in the largest preview (device pixels; the graphics card scales it), so each
+        # picture is copied to the screen as it comes: shrinking 120 pictures a second on the processor cost more
+        # than everything else the window draws. Never bigger than what's captured, nor than MOST. (A resize starts
+        # the capture again only once it stops: refresh() waits for that.)
+        s = min(vw / sw, vh / sh, 1.0, MOST[0] / sw, MOST[1] / sh)
+        w, h = max(2, int(sw * s) // 2 * 2), max(2, int(sh * s) // 2 * 2)
         fps = max(10, min(FPS, int(self.s["preview_fps"] or FPS)))
-        want = (kind, handle, w, max(2, h), 1 if self.s["cursor"] else 0, fps)
+        want = (kind, handle, w, h, 1 if self.s["cursor"] else 0, fps)
         if want == self._running and self._proc is not None and self._proc.poll() is None:
             return
         self._stop()
@@ -136,19 +139,32 @@ class Preview(QObject):
                 pass
 
     def _read(self, proc: subprocess.Popen, w: int, h: int):
+        """Each picture read straight into a new QImage: by the capture library in one call where it can (FFmpeg
+        writes a picture 32 KB at a time, and 40 reads from Python for each, 120 times a second, kept the other
+        threads waiting), and with no copy after."""
         n = w * h * 4
-        buf = bytearray(n)
-        view = memoryview(buf)
+        try:
+            d = audio.dll()
+            handle = msvcrt.get_osfhandle(proc.stdout.fileno()) if d.read_full else None
+        except (OSError, ValueError):
+            d, handle = None, None
         while True:
-            got = 0
-            while got < n:
-                k = proc.stdout.readinto(view[got:])
-                if not k:
-                    break
-                got += k
+            img = QImage(w, h, QImage.Format.Format_RGB32)
+            if img.sizeInBytes() != n:                  # (no memory for it)
+                break
+            mem = img.bits()
+            if handle is not None:
+                got = d.egc_read_full(handle, ctypes.addressof((ctypes.c_char * n).from_buffer(mem)), n)
+            else:
+                got = 0
+                while got < n:
+                    k = proc.stdout.readinto(mem[got:])
+                    if not k:
+                        break
+                    got += k
+            del mem
             if got < n:
                 break
-            img = QImage(buf, w, h, w * 4, QImage.Format.Format_RGB32).copy()
             with self._lock:
                 self._latest = img
                 send = not self._waiting
@@ -191,17 +207,21 @@ class Preview(QObject):
 
 
 class PreviewView(QWidget):
-    """The preview, filling the widget with the picture's shape kept (bars where it doesn't fit)."""
+    """The preview, filling the widget with the picture's shape kept (bars where it doesn't fit). Rounded corners are
+    painted in the colour behind them (a theme colour's name: what it sits on), so the view is opaque: a picture
+    120 times a second doesn't make what's behind it paint again too."""
 
-    def __init__(self, preview: Preview, radius: float = 8, parent: QWidget | None = None):
+    def __init__(self, preview: Preview, radius: float = 8, parent: QWidget | None = None, behind: str = "panel"):
         super().__init__(parent)
         self.p = preview
         self.radius = radius
+        self.behind = behind
+        self._corners: tuple | None = None          # (key, [the four corner pictures])
         self.badge = ""                 # a few words in the top-left corner ("● 1:23")
         self.badge_role = "accent"
         self._watching = None
         self.setMinimumSize(160, 90)
-        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, radius == 0)
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
         preview.frame.connect(self.update)
         preview.changed.connect(self.update)
 
@@ -247,20 +267,58 @@ class PreviewView(QWidget):
         self._watching = None
         self.p.watch(self, None)
 
+    def _corner_pictures(self, dpr: float) -> list[QImage]:
+        """The four corners: the colour behind, with the rounded edge cut out (smoothly), made once for each size,
+        scaling and theme."""
+        colour = QColor(getattr(theme.tokens(), self.behind, "#000000"))
+        key = (self.radius, dpr, colour.rgba())
+        if self._corners is None or self._corners[0] != key:
+            n = max(1, int(-(-self.radius * dpr // 1)))
+            tl = QImage(n, n, QImage.Format.Format_ARGB32_Premultiplied)
+            tl.fill(Qt.GlobalColor.transparent)
+            q = QPainter(tl)
+            q.setRenderHint(QPainter.RenderHint.Antialiasing)
+            cut = QPainterPath()
+            cut.addRect(QRectF(0, 0, n, n))
+            round_ = QPainterPath()
+            round_.addEllipse(QRectF(0, 0, 2 * self.radius * dpr, 2 * self.radius * dpr))
+            q.fillPath(cut.subtracted(round_), colour)
+            q.end()
+            four = [tl, tl.mirrored(True, False), tl.mirrored(False, True), tl.mirrored(True, True)]
+            for pic in four:
+                pic.setDevicePixelRatio(dpr)
+            self._corners = (key, four)
+        return self._corners[1]
+
     def paintEvent(self, e):
         k = theme.tokens()
         p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
         r = QRectF(self.rect())
-        if self.radius:
-            path = QPainterPath()
-            path.addRoundedRect(r, self.radius, self.radius)
-            p.setClipPath(path)
-        p.fillRect(r, QColor("#000000"))
+        black = QColor("#000000")
         img = self.p.image
-        if not img.isNull():
-            p.drawImage(self.picture_rect(), img)
+        dpr = self.devicePixelRatioF()
+        pr = self.picture_rect()
+        if img.isNull():
+            p.fillRect(r, black)
+        elif abs(pr.width() * dpr - img.width()) <= 2 and abs(pr.height() * dpr - img.height()) <= 2:
+            # as big as it's shown (the preview asks for exactly that): copied pixel for pixel in the screen's own
+            # pixels, the quickest way there is, and black only where the picture isn't
+            W, H = round(self.width() * dpr), round(self.height() * dpr)
+            x, y = round((W - img.width()) / 2), round((H - img.height()) / 2)
+            p.save()
+            p.resetTransform()
+            p.scale(1 / dpr, 1 / dpr)
+            for bar in ((0, 0, x, H), (x + img.width(), 0, W - x - img.width(), H), (x, 0, img.width(), y),
+                        (x, y + img.height(), img.width(), H - y - img.height())):
+                if bar[2] > 0 and bar[3] > 0:
+                    p.fillRect(*bar, black)
+            p.drawImage(QPointF(x, y), img)
+            p.restore()
+        else:                   # another size for a moment (just resized, or a second preview of another size)
+            p.fillRect(r, black)
+            p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            p.drawImage(pr, img)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
         if img.isNull() or self.p.message:
             p.setPen(QColor(k.text2) if img.isNull() else QColor("#ffffff"))
             p.setFont(theme.font("Caption"))
@@ -281,4 +339,10 @@ class PreviewView(QWidget):
             colour = {"bad": QColor("#ff6b5e"), "good": QColor("#56c28a")}.get(self.badge_role, QColor(k.accent))
             p.setPen(colour)
             p.drawText(chip, Qt.AlignmentFlag.AlignCenter, self.badge)
+        if self.radius:
+            tl, tr_, bl, br = self._corner_pictures(dpr)
+            c = tl.width() / dpr
+            for pic, at in ((tl, QPointF(0, 0)), (tr_, QPointF(r.width() - c, 0)), (bl, QPointF(0, r.height() - c)),
+                            (br, QPointF(r.width() - c, r.height() - c))):
+                p.drawImage(at, pic)
         p.end()

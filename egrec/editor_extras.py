@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, 
                                QVBoxLayout, QWidget)
 
 from . import captions as speech
-from . import edits, exporter, hotkeys, i18n, look, paths
+from . import edits, exporter, hotkeys, i18n, look, padlog, padview, paths
 from . import eg_theme as theme
 from . import library as lib
 from . import timeline as tl
@@ -47,7 +47,8 @@ INSPECTOR_W = {"de": 364, "fr": 364, "es": 356, "pt-BR": 356}.get(i18n.code, 340
 # the ways to save, kept in Settings: Reset everything puts them back as Hindsight first has them
 RESET_KEYS = ("export_preset", "export_target", "export_mb", "gif_width", "gif_fps", "export_audio_format",
               "export_shape", "export_fill", "export_speed", "export_short", "export_fps", "export_codec",
-              "export_loud", "export_fade", "export_fade_picture", "captions_burn")
+              "export_loud", "export_fade", "export_fade_picture", "captions_burn", "inputs_side", "inputs_size",
+              "inputs_lines", "inputs_counts", "inputs_notation")
 
 
 def _combo(items, name: str) -> QComboBox:
@@ -151,9 +152,9 @@ class EditorExtras:
         self.zoom_box.setToolTip(tr("Closer in on one part of the picture, for the whole part saved"))
         self.zoom_x = _slider(0, 100, 50, tr("Zoom: from the left to the right"))
         self.zoom_y = _slider(0, 100, 50, tr("Zoom: from the top to the bottom"))
-        self.zoom_box.currentIndexChanged.connect(lambda _: self._edit_changed())
-        self.zoom_x.valueChanged.connect(lambda _: self._edit_changed())
-        self.zoom_y.valueChanged.connect(lambda _: self._edit_changed())
+        self.zoom_box.currentIndexChanged.connect(lambda _: self._zoom_control())
+        self.zoom_x.valueChanged.connect(lambda _: self._zoom_control())
+        self.zoom_y.valueChanged.connect(lambda _: self._zoom_control())
         self.zoom_x_row = self._r_value(labelled(tr("Across"), self.zoom_x, LABEL_W), tr("Across"), self.zoom_x, 50)
         self.zoom_y_row = self._r_value(labelled(tr("Down"), self.zoom_y, LABEL_W), tr("Down"), self.zoom_y, 50)
         self.zoom_move = _combo(edits.ZOOM_MOVES, tr("How the zoom moves"))
@@ -178,8 +179,31 @@ class EditorExtras:
         self.zoom_at_row = self._resettable(labelled(tr("When"), at_box, LABEL_W), tr("When"),
                                             lambda: self.zoom_at == 0.0,
                                             lambda: (setattr(self, "zoom_at", 0.0), self._edit_changed()))
+        # a zoom along points: each change of the zoom sets a point at the playhead; it eases from one to the next
+        self.zoom_keys: list[list] = []                 # [t (the clip's time), factor, across, down]
+        self.zoom_keys_text = theme.label("", "Body")
+        self.zoom_prev = theme.icon_button("left", tr("The point before"), 14)
+        self.zoom_next = theme.icon_button("right", tr("The next point"), 14)
+        self.zoom_prev.clicked.connect(lambda: self._zoom_key_go(-1))
+        self.zoom_next.clicked.connect(lambda: self._zoom_key_go(1))
+        self.zoom_key_remove = button(tr("Remove this point"), "link")
+        self.zoom_key_remove.clicked.connect(self._zoom_key_remove)
+        keys_box = QWidget()
+        kb = QHBoxLayout(keys_box)
+        kb.setContentsMargins(0, 0, 0, 0)
+        kb.setSpacing(6)
+        for w in (self.zoom_keys_text, self.zoom_prev, self.zoom_next, self.zoom_key_remove):
+            kb.addWidget(w)
+        kb.addStretch(1)
+        self.zoom_keys_row = self._resettable(labelled(tr("Points"), keys_box, LABEL_W), tr("Points"),
+                                              lambda: not self.zoom_keys, self._zoom_keys_clear)
+        self.zoom_keys_note = theme.label(tr("Change the zoom at different moments: each change is a point at the "
+                                             "playhead, and the zoom moves smoothly from one point to the next."),
+                                          "Caption", "dim")
+        self.zoom_keys_note.setWordWrap(True)
         for w in (self._r_value(labelled(tr("Zoom"), self.zoom_box, LABEL_W), tr("Zoom"), self.zoom_box, 1.0),
-                  self.zoom_x_row, self.zoom_y_row, self.zoom_move_row, self.zoom_at_row):
+                  self.zoom_x_row, self.zoom_y_row, self.zoom_move_row, self.zoom_at_row, self.zoom_keys_row,
+                  self.zoom_keys_note):
             self.zoom_fold.lay.addWidget(w)
         il.addWidget(self.zoom_fold)
         # colour
@@ -279,6 +303,123 @@ class EditorExtras:
                                    lambda: (setattr(self, "logo_path", ""), self._edit_changed())), *self.logo_rows):
             self.logo_fold.lay.addWidget(w)
         il.addWidget(self.logo_fold)
+        self._build_inputs(il)
+
+    def _build_inputs(self, il):
+        """The controller's command history (a clip recorded with it on): on the picture or not, and how."""
+        self.inputs_data: dict | None = None
+        self._inputs_cut: tuple = (None, None)          # (the parts and speed it was cut for, the cut)
+        self._inputs_rows = None
+        self.inputs_fold = Fold(tr("Command history"), self.s, "editor_fold_inputs")
+        self.inputs_show = WrapCheck(tr("On the picture"))
+        self.inputs_show.setToolTip(tr("The controller's changes, recorded with the clip, drawn at the side of the saved "
+                                       "video as fighting games show them"))
+        self.inputs_show.toggled.connect(lambda _: self._edit_changed())
+        self.inputs_side = _combo([("left", tr("Left")), ("right", tr("Right"))], tr("Side"))
+        self.inputs_side.activated.connect(lambda _: self._choice("inputs_side", self.inputs_side.currentData()))
+        self.inputs_size = _combo([(k, n) for k, n, _ in padview.SIZES], tr("Size"))
+        self.inputs_size.activated.connect(lambda _: self._choice("inputs_size", self.inputs_size.currentData()))
+        self.inputs_lines = QSpinBox()
+        self.inputs_lines.setRange(3, 30)
+        self.inputs_lines.setAccessibleName(tr("Lines"))
+        self.inputs_lines.setToolTip(tr("How many changes are shown at once"))
+        self.inputs_lines.valueChanged.connect(lambda v: self._choice("inputs_lines", int(v)))
+        self.inputs_counts = WrapCheck(tr("Frame counts"))
+        self.inputs_counts.setToolTip(tr("How many frames each line lasted (sixtieths of a second of the game), the newest "
+                                         "counting up"))
+        self.inputs_counts.toggled.connect(lambda on: self._choice("inputs_counts", bool(on)))
+        self.inputs_notation = _combo(padview.NOTATIONS, tr("Directions"))
+        self.inputs_notation.activated.connect(lambda _: self._choice("inputs_notation",
+                                                                      self.inputs_notation.currentData()))
+        self.inputs_dev = _combo([], tr("Controller"))
+        self.inputs_dev.currentIndexChanged.connect(lambda _: self._edit_changed())
+        self.inputs_dev_row = self._r_value(labelled(tr("Player"), self.inputs_dev, LABEL_W), tr("Player"),
+                                            self.inputs_dev, -1)
+        self.inputs_style = [
+            self._r_setting(labelled(tr("Side"), self.inputs_side, LABEL_W), tr("Side"), "inputs_side", self.inputs_side),
+            self._r_setting(labelled(tr("Size"), self.inputs_size, LABEL_W), tr("Size"), "inputs_size", self.inputs_size),
+            self._r_setting(labelled(tr("Lines"), self.inputs_lines, LABEL_W), tr("Lines"), "inputs_lines",
+                            self.inputs_lines),
+            self._r_setting(labelled(tr("Arrows"), self.inputs_notation, LABEL_W), tr("Directions"), "inputs_notation",
+                            self.inputs_notation),
+            self._r_setting(labelled("", self.inputs_counts, LABEL_W), tr("Frame counts"), "inputs_counts",
+                            self.inputs_counts),
+            self.inputs_dev_row]
+        for w in (self._r_value(labelled("", self.inputs_show, LABEL_W), tr("On the picture"), self.inputs_show, False),
+                  *self.inputs_style):
+            self.inputs_fold.lay.addWidget(w)
+        il.addWidget(self.inputs_fold)
+        self.inputs_fold.hide()
+
+    def _inputs_controls_load(self):
+        """The command history's look as chosen last (kept in Settings)."""
+        _set(self.inputs_side, self.s["inputs_side"])
+        _set(self.inputs_size, self.s["inputs_size"])
+        _set(self.inputs_lines, int(self.s["inputs_lines"] or 12))
+        _set(self.inputs_counts, bool(self.s["inputs_counts"]))
+        _set(self.inputs_notation, self.s["inputs_notation"])
+
+    def _inputs_load(self, item):
+        """A clip opened: its command history, if it was recorded with one."""
+        video = item is not None and item.kind not in ("screenshot", "audio")
+        self.inputs_data = padlog.read(item.path) if video else None
+        self._inputs_cut = (None, None)
+        self._inputs_rows = None
+        _set(self.inputs_show, False)
+        self.inputs_dev.blockSignals(True)
+        self.inputs_dev.clear()
+        self.inputs_dev.addItem(tr("The one used most"), -1)
+        devs = sorted({e[1] for e in self.inputs_data["events"]}) if self.inputs_data else []
+        for n, d in enumerate(devs):
+            info = (self.inputs_data.get("devices") or {}).get(str(d)) or {}
+            self.inputs_dev.addItem(info.get("name") or tr("Controller {n}", n=n + 1), d)
+        self.inputs_dev.setCurrentIndex(0)
+        self.inputs_dev.blockSignals(False)
+        self.inputs_dev_row.setVisible(len(devs) > 1)
+        self._inputs_controls_load()
+        self.inputs_fold.setVisible(self.inputs_data is not None)
+
+    def _inputs_edit(self) -> edits.Inputs | None:
+        if not self.inputs_data or not self.inputs_show.isChecked():
+            return None
+        return edits.Inputs(int(self.inputs_dev.currentData() if self.inputs_dev.currentData() is not None else -1),
+                            self.s["inputs_side"], self.s["inputs_size"], int(self.s["inputs_lines"] or 12),
+                            bool(self.s["inputs_counts"]), self.s["inputs_notation"])
+
+    def _inputs_preview(self, t: float):
+        """The player shows the history as the save will have it, at t (the clip's time)."""
+        ov = getattr(self, "pic_overlay", None)
+        if ov is None:
+            return
+        e = self._inputs_edit() if self.preset not in ("copy", "audio") else None
+        if e is None:
+            if ov.inputs is not None:
+                ov.set_inputs(None)
+            self._inputs_rows = None
+            return
+        speed = float(self.speed.currentData() or 1.0)
+        parts = self.seq.parts() if self.seq.pieces else [(0.0, self.item.duration or 0.0)]
+        key = (tuple(parts), speed)
+        if self._inputs_cut[0] != key:
+            self._inputs_cut = (key, padlog.cut(self.inputs_data, parts, speed))
+        data = self._inputs_cut[1]
+        out = self.seq.to_out(t) if self.seq.pieces else t
+        if data is None or out is None:
+            lines, kind = [], "xinput"
+        else:
+            dev = e.dev if e.dev >= 0 and any(x[1] == e.dev for x in data["events"]) else padlog.main_device(data)
+            evs = padlog.device_events(data, dev)
+            times = [x[0] for x in evs]
+            lines = padlog.rows(evs, times, out / max(0.05, speed), e.lines, float(data.get("speed", 1.0) or 1.0))
+            kind = str(((data.get("devices") or {}).get(str(dev)) or {}).get("kind") or ("xinput" if dev < 16 else "hid"))
+        state = (tuple(lines), kind, e.side, e.size, e.lines, e.counts, e.notation)
+        if state != self._inputs_rows:
+            self._inputs_rows = state
+            want = (self.s["inputs_set"], repr(sorted(dict(self.s["inputs_looks"]).items())))
+            if getattr(self, "_inputs_look", (None, None))[0] != want:
+                self._inputs_look = (want, padview.Look(self.s))    # its pictures read once, not each frame
+            ov.set_inputs((lines, kind, padview.Style(e.side, e.size, e.lines, e.counts, e.notation),
+                           self._inputs_look[1]))
 
     def _build_sound(self, il):
         """Under the sound choice: as loud as videos online, and fades."""
@@ -420,7 +561,9 @@ class EditorExtras:
         self.lut_path = ""
         for w, v in ((self.zoom_move, ""), (self.logo_where, "br"), (self.logo_size, 15), (self.logo_strength, 90)):
             _set(w, v)
+        self._inputs_load(item)
         self.zoom_at = 0.0
+        self.zoom_keys = []
         self.hide_boxes.clear()
         if getattr(self, "pic_overlay", None) is not None:
             self.pic_overlay.current = -1
@@ -560,7 +703,8 @@ class EditorExtras:
         """The controls of the clip's own changes (those not kept in Settings), for Reset everything and its Undo."""
         return [self.zoom_box, self.zoom_x, self.zoom_y, self.zoom_move, self.bright, self.contrast, self.sat,
                 self.sharpen, self.text_edit, self.text_where, self.text_long, self.smooth, self.logo_where,
-                self.logo_size, self.logo_strength, self.caps_track, self.caps_lang, self.crop_pos, self.follow_box]
+                self.logo_size, self.logo_strength, self.caps_track, self.caps_lang, self.crop_pos, self.follow_box,
+                self.inputs_show, self.inputs_dev]
 
     def _snapshot(self) -> dict:
         m = self.mixer
@@ -573,6 +717,7 @@ class EditorExtras:
             "music": (m.music, mr.volume.value(), mr.mute.isChecked()) if m.music is not None and mr is not None else None,
             "controls": [(w, _get(w)) for w in self._clip_controls()],
             "lut": self.lut_path, "logo": self.logo_path, "zoom_at": self.zoom_at,
+            "zoom_keys": [list(k) for k in self.zoom_keys],
             "hide": [list(b) for b in self.hide_boxes],
             "captions": ([list(x) for x in self.caption_lines], self.caption_lang),
             "sound": (self.sound.currentData(), self._auto_heard),
@@ -623,6 +768,7 @@ class EditorExtras:
         for k, v in snap["settings"].items():
             self.s.set(k, v)
         self._load_choices()
+        self._inputs_controls_load()
         _set(self.loud, self.s["export_loud"])
         _set(self.fade_box, float(self.s["export_fade"] or 0.0))
         _set(self.fade_picture, self.s["export_fade_picture"])
@@ -633,6 +779,7 @@ class EditorExtras:
         for w, v in snap["controls"]:
             _set(w, v)
         self.lut_path, self.logo_path, self.zoom_at = snap["lut"], snap["logo"], snap["zoom_at"]
+        self.zoom_keys = [list(k) for k in snap.get("zoom_keys", [])]
         self.hide_boxes[:] = [list(b) for b in snap["hide"]]
         lines, lang = snap["captions"]
         if lines:
@@ -641,7 +788,7 @@ class EditorExtras:
         before = self.tv.state()
         self.tv.restore(snap["timeline"])
         for r in self.mixer.rows:
-            vol, mute, solo = snap["tracks"].get(r.index, (r.default_vol, not r.default_on, False))
+            vol, mute, solo = snap["tracks"].get(r.index, (r.default_vol, not r.default_on, r.default_picked))
             r.volume.setValue(vol)
             r.mute.setChecked(mute)
             r.solo.setChecked(solo)
@@ -681,6 +828,15 @@ class EditorExtras:
         e.zoom = (z, self.zoom_x.value() / 100, self.zoom_y.value() / 100) if z > 1 else None
         e.zoom_move = (self.zoom_move.currentData() or "") if e.zoom else ""
         e.zoom_at = self.zoom_at
+        if self.zoom_move.currentData() == "keys" and self.zoom_keys:
+            keys = []
+            for t, f, x, y in self.zoom_keys:            # the points in the part's time; those in parts left out go
+                out = self.seq.to_out(t) if self.seq.pieces else t
+                if out is not None:
+                    keys.append((float(out), float(f), float(x), float(y)))
+            most = max((k[1] for k in keys), default=1.0)
+            e.zoom = (most, keys[0][2], keys[0][3]) if most > 1 and keys else None
+            e.zoom_move, e.zoom_keys = ("keys", keys) if e.zoom else ("", [])
         e.hide = [tuple(b) for b in self.hide_boxes]
         if self.logo_path and os.path.exists(self.logo_path):
             e.logo = edits.Logo(self.logo_path, self.logo_where.currentData() or "br", self.logo_size.value() / 100,
@@ -699,6 +855,7 @@ class EditorExtras:
         e.codec = self.codec_box.currentData() or "h264"
         e.short = int(self.size_box.currentData() or 0)
         e.fps = int(self.rate_box.currentData() or 0)
+        e.inputs = self._inputs_edit()
         return e
 
     def _edit_changed(self):
@@ -716,15 +873,19 @@ class EditorExtras:
         self.codec_row.setVisible(p == "high" or (p == "share" and tgt.key == "youtube"))
         self.smooth_row.setVisible(not copy and not audio and float(self.speed.currentData() or 1.0) < 1)
         pic = not copy and not audio and self.item is not None and self.item.kind not in ("screenshot", "audio")
-        for f in (self.zoom_fold, self.colour_fold, self.text_fold, self.hide_fold, self.logo_fold):
+        for f in (self.zoom_fold, self.colour_fold, self.text_fold, self.hide_fold, self.logo_fold, self.inputs_fold):
             f.setEnabled(pic)
             f.setToolTip("" if pic else tr("Same quality keeps the picture as it was recorded: choose High quality, "
                                         "For sharing or GIF to change it") if copy else "")
-        zoomed = float(self.zoom_box.currentData() or 1.0) > 1
+        keyed = self.zoom_move.currentData() == "keys"
+        zoomed = float(self.zoom_box.currentData() or 1.0) > 1 or keyed
         self.zoom_x_row.setVisible(zoomed)
         self.zoom_y_row.setVisible(zoomed)
         self.zoom_move_row.setVisible(zoomed)
         self.zoom_at_row.setVisible(zoomed and self.zoom_move.currentData() == "at")
+        self.zoom_keys_row.setVisible(keyed)
+        self.zoom_keys_note.setVisible(keyed and len(self.zoom_keys) < 2)
+        self._zoom_keys_ui()
         self.zoom_at_text.setText(_clock(self.zoom_at))
         cur = getattr(self, "pic_overlay", None)
         chosen = cur.current if cur is not None and 0 <= cur.current < len(self.hide_boxes) else -1
@@ -767,8 +928,11 @@ class EditorExtras:
         self.over_btn.setVisible(moving and not seq.is_whole())
 
     def _extras_tick(self, t: float):
-        """As the clip plays: the text on the picture while it's shown, a zoom or crop that moves."""
+        """As the clip plays: the text on the picture while it's shown, a zoom or crop that moves, the command
+        history."""
         self._preview_text(t)
+        self._inputs_preview(t)
+        self._zoom_follow(t)
         if getattr(self, "_pic_moves", False):
             self._crop_preview(moving=True)
 
@@ -777,7 +941,82 @@ class EditorExtras:
         if self.zoom_move.currentData() == "at" and not self.zoom_at:
             self._zoom_at_here()
             return
+        if self.zoom_move.currentData() == "keys" and not self.zoom_keys:
+            self._zoom_key_set()                    # the zoom as it is now: the first point
         self._edit_changed()
+
+    # ---------------------------------------------------------------- zoom points
+    def _zoom_t(self) -> float:
+        return float(self.tv.pos if self.seq.pieces else (self.view.time if self.view is not None else 0.0))
+
+    def _zoom_key_index(self, t: float | None = None) -> int:
+        """The point at the playhead (within half a frame), or -1."""
+        t = self._zoom_t() if t is None else t
+        tol = 0.5 / max(1.0, float(getattr(self.tv, "fps", 60.0) or 60.0))
+        for i, k in enumerate(self.zoom_keys):
+            if abs(k[0] - t) <= tol:
+                return i
+        return -1
+
+    def _zoom_key_set(self):
+        """The zoom's controls as they are now, as the point at the playhead (a new one if there's none)."""
+        k = [self._zoom_t(), float(self.zoom_box.currentData() or 1.0), self.zoom_x.value() / 100,
+             self.zoom_y.value() / 100]
+        i = self._zoom_key_index(k[0])
+        if i >= 0:
+            self.zoom_keys[i][1:] = k[1:]
+        elif len(self.zoom_keys) < edits.ZOOM_KEYS_MAX:
+            self.zoom_keys.append(k)
+            self.zoom_keys.sort(key=lambda x: x[0])
+        else:
+            self.notify(tr("A zoom can move along {n} points at most.", n=edits.ZOOM_KEYS_MAX), "warn")
+
+    def _zoom_control(self):
+        """The zoom, across or down changed by hand: along points, that's a point at the playhead."""
+        if self.zoom_move.currentData() == "keys":
+            self._zoom_key_set()
+        self._edit_changed()
+
+    def _zoom_keys_ui(self):
+        n = len(self.zoom_keys)
+        self.zoom_keys_text.setText(trn("{n} point", "{n} points", n))
+        t = self._zoom_t()
+        self.zoom_prev.setEnabled(any(k[0] < t - 1e-3 for k in self.zoom_keys))
+        self.zoom_next.setEnabled(any(k[0] > t + 1e-3 for k in self.zoom_keys))
+        self.zoom_key_remove.setVisible(self._zoom_key_index(t) >= 0)
+
+    def _zoom_key_go(self, step: int):
+        t = self._zoom_t()
+        times = [k[0] for k in self.zoom_keys]
+        to = max((x for x in times if x < t - 1e-3), default=None) if step < 0 else \
+            min((x for x in times if x > t + 1e-3), default=None)
+        if to is not None:
+            self._seek(to)
+            self._zoom_follow(to)
+
+    def _zoom_key_remove(self):
+        i = self._zoom_key_index()
+        if i >= 0:
+            del self.zoom_keys[i]
+            self._zoom_follow(self._zoom_t())
+            self._edit_changed()
+
+    def _zoom_keys_clear(self):
+        self.zoom_keys.clear()
+        self._edit_changed()
+
+    def _zoom_follow(self, t: float):
+        """Along points: the zoom's controls show where it is at t (not while one is being dragged)."""
+        if self.zoom_move.currentData() != "keys" or not self.zoom_keys:
+            return
+        if self.zoom_x.isSliderDown() or self.zoom_y.isSliderDown() or self.zoom_box.view().isVisible():
+            return
+        f, x, y = edits.zoom_keys_at([tuple(k) for k in self.zoom_keys], t)
+        near = min((v for v, _n in ZOOMS), key=lambda v: abs(v - f))
+        _set(self.zoom_box, near)
+        _set(self.zoom_x, int(round(x * 100)))
+        _set(self.zoom_y, int(round(y * 100)))
+        self._zoom_keys_ui()
 
     def _zoom_at_here(self):
         t = self.view.time if self.view is not None else 0.0
@@ -1097,6 +1336,8 @@ class EditorExtras:
                 ov.set_logo(None)
         self._text_shown = None
         self._preview_text(self.view.time)
+        self._inputs_rows = None
+        self._inputs_preview(self.view.time)
 
     def _preview_text(self, t: float):
         if self.view is None:

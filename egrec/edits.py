@@ -72,8 +72,21 @@ class Logo:
 
 
 HIDE_STYLES = [("blur", tr("Blurred")), ("pixels", tr("Pixelated")), ("black", tr("Black"))]
-ZOOM_MOVES = [("", tr("The whole time")), ("slow", tr("Slowly closer over the part")), ("at", tr("Closer at a moment"))]
+ZOOM_MOVES = [("", tr("The whole time")), ("slow", tr("Slowly closer over the part")), ("at", tr("Closer at a moment")),
+              ("keys", tr("Along points you set"))]
+ZOOM_KEYS_MAX = 60              # points a zoom can move along (each one lengthens the filter FFmpeg works out per frame)
 PUNCH = 0.4                     # seconds a zoom "at a moment" takes to close in
+
+
+@dataclass
+class Inputs:
+    """The controller's command history drawn on the saved picture (padview), from the clip's .inputs file."""
+    dev: int = -1               # which controller (-1: the one used most)
+    side: str = "left"          # left | right
+    size: str = "m"             # s | m | l
+    lines: int = 12
+    counts: bool = True         # how many frames each line lasted
+    notation: str = "arrows"    # arrows | numbers
 
 
 @dataclass
@@ -88,6 +101,7 @@ class Edit:
     zoom: tuple | None = None                           # (factor, centre across 0…1, centre down 0…1)
     zoom_move: str = ""                                 # "": the same all the time | "slow" | "at" (ZOOM_MOVES)
     zoom_at: float = 0.0                                # "at": when, in seconds into the part (before its speed)
+    zoom_keys: list = field(default_factory=list)       # "keys": [(t, factor, across, down)], t as zoom_at
     hide: list = field(default_factory=list)            # [(x, y, w, h, style)]: parts of the picture hidden, as shares
                                                         # of it (0…1), in the recording's picture (HIDE_STYLES)
     logo: Logo | None = None                            # a picture over the saved one
@@ -106,6 +120,7 @@ class Edit:
     codec: str = "h264"
     short: int = 0                                      # the picture's short side at most (0: as it is)
     fps: int = 0                                        # frames a second at most (0: as it is)
+    inputs: Inputs | None = None                        # the command history on the picture
 
     def sound_changed(self) -> bool:
         return (self.loud or self.fade > 0 or self.music is not None
@@ -115,7 +130,7 @@ class Edit:
         return bool(self.zoom or self.bright or self.contrast or self.sat or self.lut or self.sharpen or
                     self.hide or (self.logo and self.logo.path) or
                     (self.text and self.text.text.strip()) or (self.captions and self.captions_burn) or
-                    (self.fade > 0 and self.fade_picture))
+                    (self.fade > 0 and self.fade_picture) or self.inputs is not None)
 
 
 # ---------------------------------------------------------------- time: the parts kept
@@ -377,12 +392,62 @@ def zoom_at_time(edit: Edit, t: float, length: float) -> float:
     return 1 + (z - 1) * p * p * (3 - 2 * p)
 
 
+def zoom_keys_at(keys: list, t: float) -> tuple[float, float, float]:
+    """Along points (t, factor, across, down): where the zoom is at t, easing in and out of each point."""
+    pts = sorted(tuple(float(v) for v in k) for k in keys)
+    if not pts:
+        return 1.0, 0.5, 0.5
+    if t <= pts[0][0]:
+        return pts[0][1], pts[0][2], pts[0][3]
+    for a, b in zip(pts, pts[1:]):
+        if a[0] <= t < b[0]:
+            p = (t - a[0]) / max(1e-6, b[0] - a[0])
+            q = p * p * (3 - 2 * p)
+            return tuple(a[i] + (b[i] - a[i]) * q for i in (1, 2, 3))
+    return pts[-1][1], pts[-1][2], pts[-1][3]
+
+
+def zoom_now(edit: Edit, t: float, length: float) -> tuple | None:
+    """(factor, across, down) at t seconds into the part (before its speed); None with no zoom."""
+    if edit.zoom_move == "keys" and edit.zoom_keys:
+        return zoom_keys_at(edit.zoom_keys, t)
+    if not edit.zoom:
+        return None
+    return zoom_at_time(edit, t, length), edit.zoom[1], edit.zoom[2]
+
+
+def _keys_expr(pts: list, i: int, T: str) -> str:
+    """One of a point's values (1 factor, 2 across, 3 down) along the points at time T, as FFmpeg works it out."""
+    terms = [f"lt({T},{pts[0][0]:.4f})*{pts[0][i]:.4f}"]
+    for a, b in zip(pts, pts[1:]):
+        if b[0] - a[0] < 1e-4:
+            continue
+        if abs(b[i] - a[i]) < 1e-6:
+            terms.append(f"gte({T},{a[0]:.4f})*lt({T},{b[0]:.4f})*{a[i]:.4f}")
+        else:
+            p = f"(({T}-{a[0]:.4f})/{b[0] - a[0]:.4f})"
+            terms.append(f"gte({T},{a[0]:.4f})*lt({T},{b[0]:.4f})*({a[i]:.4f}+{b[i] - a[i]:.4f}*{_smooth(p)})")
+    terms.append(f"gte({T},{pts[-1][0]:.4f})*{pts[-1][i]:.4f}")
+    return _balanced(terms)
+
+
 def moving_zoom(edit: Edit, w: int, h: int, fps: float, length: float) -> list[str]:
-    """A zoom that closes in over time, smoothly (a fraction of a pixel at a time): the frames counted at a steady
-    rate first, so the n-th is at n / fps seconds."""
+    """A zoom that closes in or moves over time, smoothly (a fraction of a pixel at a time): the frames counted at a
+    steady rate first, so the n-th is at n / fps seconds."""
     z, cx, cy = edit.zoom
     f = max(1.0, float(fps or 60.0))
     t = f"(in/{f:g})"
+    if edit.zoom_move == "keys" and edit.zoom_keys:
+        pts = sorted(tuple(float(v) for v in k) for k in edit.zoom_keys)[:ZOOM_KEYS_MAX]
+        pts = [(a, max(1.0, min(8.0, zf)), min(1.0, max(0.0, x)), min(1.0, max(0.0, y))) for a, zf, x, y in pts]
+        # each corner's expression works out the factor and the centre once (st/ld: kept while it's worked out)
+        zs, xs, ys = _keys_expr(pts, 1, t), _keys_expr(pts, 2, t), _keys_expr(pts, 3, t)
+        X = f"st(0,{zs});st(1,{xs});max(0,min(W-W/ld(0),ld(1)*W-W/ld(0)/2))"
+        Y = f"st(0,{zs});st(2,{ys});max(0,min(H-H/ld(0),ld(2)*H-H/ld(0)/2))"
+        XR = f"st(0,{zs});st(1,{xs});max(0,min(W-W/ld(0),ld(1)*W-W/ld(0)/2))+W/ld(0)"
+        YB = f"st(0,{zs});st(2,{ys});max(0,min(H-H/ld(0),ld(2)*H-H/ld(0)/2))+H/ld(0)"
+        return [f"fps={f:g}", f"perspective=x0='{X}':y0='{Y}':x1='{XR}':y1='{Y}':x2='{X}':y2='{YB}'"
+                              f":x3='{XR}':y3='{YB}':interpolation=cubic:eval=frame"]
     if edit.zoom_move == "slow":
         prog = f"min(1,{t}/{max(0.1, length):.4f})"
     else:
@@ -483,7 +548,7 @@ def picture_chain(edit: Edit, w: int, h: int, fps: float = 60.0, length: float =
     """Zoom (back to the picture's own size, so everything after it is the same) and colour."""
     f = []
     r = zoom_rect(edit.zoom, w, h)
-    if r and edit.zoom_move in ("slow", "at"):
+    if r and edit.zoom_move in ("slow", "at", "keys"):
         f += moving_zoom(edit, w, h, fps, length)
     elif r:
         x, y, zw, zh = r

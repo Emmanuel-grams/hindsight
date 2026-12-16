@@ -4,7 +4,7 @@ $ErrorActionPreference = "Stop"
 $root = $PSScriptRoot
 $py = "$root\.venv\Scripts\python.exe"
 if (-not (Test-Path $py)) { throw "Run setup.ps1 first." }
-foreach ($f in "libmpv-2.dll", "ffmpeg.exe", "ffprobe.exe", "egcapture.dll", "egtimer.dll") {
+foreach ($f in "libmpv-2.dll", "ffmpeg.exe", "ffprobe.exe", "egcore.dll", "egtimer.dll") {
     if (-not (Test-Path "$root\bin\$f")) { throw "bin\$f missing - run setup.ps1 first." }
 }
 $work = "$root\build\pyinstaller"           # only this; build\preview (the design pictures) stays
@@ -23,7 +23,8 @@ try {
         "$root\run.pyw"
     if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed" }
     New-Item -ItemType Directory -Force "$out\bin" | Out-Null
-    # FFmpeg, mpv, the sound layer and the timer; the noise model and the person model; whisper.cpp in its own folder
+    # FFmpeg, mpv, the native layer (egcore.dll) and the timer; the noise model and the person model; whisper.cpp in its
+    # own folder
     Get-ChildItem "$root\bin" -File |
         Where-Object { $_.Extension -in ".dll", ".exe", ".rnnn", ".onnx" -and $_.Name -notlike "*.old.*" } |
         Copy-Item -Destination "$out\bin" -Force
@@ -49,6 +50,16 @@ try {
                 "numpy.txt" = "$site\numpy-*.dist-info\licenses\LICENSE.txt"
                 "onnxruntime.txt" = "$site\onnxruntime\LICENSE"
                 "onnxruntime-ThirdPartyNotices.txt" = "$site\onnxruntime\ThirdPartyNotices.txt" }
+    # egcore.dll's parts: Rust's standard library, the windows crates, libm, and the GNU toolchain's unwinder (libgcc)
+    $rustc = (Get-Command rustc -ErrorAction SilentlyContinue).Source
+    if (-not $rustc) { $rustc = "$env:USERPROFILE\.cargo\bin\rustc.exe" }
+    $rust = if (Test-Path $rustc) { (& $rustc --print sysroot) + "\share\doc\rust" } else { "$env:USERPROFILE\missing-rust" }
+    $crates = "$env:USERPROFILE\.cargo\registry\src\*"
+    $texts += @{ "rust-COPYRIGHT-library.html" = "$rust\COPYRIGHT-library.html"; "rust-MIT.txt" = "$rust\licenses\MIT.txt"
+                 "rust-Apache-2.0.txt" = "$rust\licenses\Apache-2.0.txt"
+                 "libgcc-GCC-exception-3.1.txt" = "$rust\licenses\GCC-exception-3.1.txt"
+                 "windows-rs-MIT.txt" = "$crates\windows-0.58.0\license-mit"
+                 "libm.txt" = "$crates\libm-0.2.16\LICENSE.txt" }
     foreach ($t in $texts.GetEnumerator()) {
         $src = Get-Item $t.Value -ErrorAction SilentlyContinue | Select-Object -First 1
         if ($src) { Copy-Item $src.FullName "$out\licenses\$($t.Key)" -Force } else { Write-Warning "licence text missing: $($t.Value)" }
@@ -58,6 +69,10 @@ FFmpeg (bin\ffmpeg.exe and its DLLs) is the GPL build from https://github.com/Bt
 its source is at https://github.com/FFmpeg/FFmpeg. libmpv (bin\libmpv-2.dll) is from
 https://github.com/shinchiro/mpv-winbuild-cmake, under the GNU GPL 2 or later; its source is at https://github.com/mpv-player/mpv.
 Qt and PySide6 are under the GNU LGPL 3 (https://www.qt.io/licensing). Hindsight itself is under the GNU GPL 3 (LICENSE.txt).
+bin\egcore.dll is Hindsight's own, written in Rust (native\egcore). Built into it: Rust's standard library (MIT or
+Apache 2.0, rust-*.txt), Microsoft's windows, windows-core and windows-sys crates (MIT or Apache 2.0, windows-rs-MIT.txt),
+libm (MIT, libm.txt) and the GNU toolchain's libgcc (GNU GPL 3 with the GCC Runtime Library Exception,
+libgcc-GCC-exception-3.1.txt).
 whisper.cpp (bin\whisper) is from https://github.com/ggml-org/whisper.cpp, under the MIT licence.
 The noise model for voices (bin\bd.rnnn) is from https://github.com/GregorR/rnnoise-models, whose author says it isn't
 subject to copyright. The camera's person model (bin\rvm_mobilenetv3_fp16.onnx) is Robust Video Matting,

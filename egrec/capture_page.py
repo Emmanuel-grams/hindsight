@@ -1625,8 +1625,7 @@ class CapturePage(QWidget):
         every screen side by side is lower), but never more than half the window."""
         pc = self.preview_card
         w = pc.width() - 24
-        img = self.preview_view.p.image
-        ratio = img.width() / img.height() if not img.isNull() and img.height() else 16 / 9
+        ratio = self.preview_view.p.ratio          # (what's captured: the picture's own size follows the view)
         h = max(SMALL_PREVIEW[1], min(int(w / ratio), int(self.height() * 0.5)))
         if self.preview_view.height() != h:
             self.preview_view.setFixedHeight(h)

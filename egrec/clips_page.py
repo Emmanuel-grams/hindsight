@@ -23,6 +23,7 @@ from . import edits, i18n
 from . import eg_theme as theme
 from . import exporter, hotkeys, look
 from . import library as lib
+from . import padlog, phone
 from . import sequence as sq
 from . import timeline as tl
 from .editor_extras import INSPECTOR_W, LABEL_W, EditorExtras
@@ -197,12 +198,21 @@ class CardGrid(QListWidget):
         self.setItemDelegate(self.delegate)
         self.itemActivated.connect(lambda it: self.opened.emit(it.data(Qt.ItemDataRole.UserRole).path))
         self.setGridSize(QSize(self.MIN_W, int(self.MIN_W * 9 / 16) + 56))
+        theme.notifier.changed.connect(self._fit_cards)        # another theme: another scroll bar's width
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
-        w = self.viewport().width() - 2
+        self._fit_cards()
+
+    def _fit_cards(self):
+        """The cards as wide as the columns that fit, in the width there is with the scroll bar's room always kept.
+        Measured by the viewport, a few clips nearly filling the window never settled: the scroll bar came, the cards
+        got narrower and so shorter, everything fit, the bar went, the cards grew back, and round again (about 80 times
+        a second at one size in six)."""
+        bar = self.verticalScrollBar()
+        w = self.width() - 2 * self.frameWidth() - bar.sizeHint().width() - 2
         cols = max(1, w // self.MIN_W)
-        cw = w // cols
+        cw = max(self.MIN_W // 2, w // cols)        # a window too narrow for one card: it's cut, not squashed
         size = QSize(cw, int((cw - 12) * 9 / 16) + 62)
         if size != self.gridSize():
             self.setGridSize(size)
@@ -413,16 +423,18 @@ def part_gain(fx: edits.TrackFx, a: float, b: float) -> float:
 
 class TrackRow(QWidget):
     """One sound track in the editor's timeline: its header (name, how loud it is as the clip plays, its volume, mute,
-    solo, and a menu of what can be changed in it: a part silenced or turned down, cleaned up, moved in time) and its
-    lane, where its shape is drawn in each piece."""
+    the headphones that pick it to be heard with the other tracks picked, and a menu of what can be changed in it: a
+    part silenced or turned down, cleaned up, moved in time) and its lane, where its shape is drawn in each piece."""
     changed = Signal()
-    soloed = Signal(object, bool)
+    soloed = Signal(object, bool, bool)         # the row, picked or not, alone (Ctrl was held)
     menuWanted = Signal(object)
 
-    def __init__(self, tv, index: int, title: str, role: str, ic, on: bool = True, default_vol: int = 100):
+    def __init__(self, tv, index: int, title: str, role: str, ic, on: bool = True, default_vol: int = 100,
+                 picked: bool = False):
         super().__init__()
         self.index, self.title, self.role, self.default_on = index, title, role, on
         self.default_vol = default_vol
+        self.default_picked = picked            # heard with the others picked when the clip opens
         self.fx = edits.TrackFx()
         lay = QHBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -446,8 +458,9 @@ class TrackRow(QWidget):
         self._title_w = 0
         self.mute = theme.icon_button("volume", tr("Mute {title}", title=title), 14, True)
         self.mute.setFixedSize(24, 22)
-        self.solo = theme.icon_button("headphones", tr("Hear {title} alone", title=title), 14, True)
+        self.solo = theme.icon_button("headphones", "", 14, True)
         self.solo.setFixedSize(24, 22)
+        self.solo.setAccessibleName(tr("Hear {title} with the tracks picked", title=title))
         self.more = theme.icon_button("more", "", 14)
         self.more.setFixedSize(24, 22)
         self.more.setAccessibleName(tr("Change {title}", title=title))
@@ -487,7 +500,12 @@ class TrackRow(QWidget):
         lay.addWidget(self.lane, 1)
         self.volume.valueChanged.connect(self._vol)
         self.mute.toggled.connect(self._muted)
-        self.solo.toggled.connect(lambda v: self.soloed.emit(self, v))
+        # clicked, not toggled: only a person picks; Reset and Undo set it and tell the mixer themselves
+        self.solo.clicked.connect(lambda v: self.soloed.emit(
+            self, v, bool(QApplication.keyboardModifiers() & Qt.KeyboardModifier.ControlModifier)))
+        self.solo.toggled.connect(self._picked_shown)
+        self.solo.setChecked(picked)
+        self._picked_shown(picked)
         self._shown_on(on)
         self.set_fx(self.fx, emit=False)
 
@@ -507,8 +525,12 @@ class TrackRow(QWidget):
     def gain(self) -> float:
         return self.volume.value() / 100.0
 
+    @property
+    def picked(self) -> bool:
+        return self.solo.isChecked()
+
     def level_default(self) -> bool:
-        return self.on == self.default_on and self.volume.value() == self.default_vol and not self.solo.isChecked()
+        return self.on == self.default_on and self.volume.value() == self.default_vol and self.picked == self.default_picked
 
     def is_default(self) -> bool:
         return self.level_default() and self.fx.is_default()
@@ -531,11 +553,20 @@ class TrackRow(QWidget):
         self.volume.setValue(self.default_vol)
         self.pct.setText(f"{self.default_vol}%")
         self.mute.setChecked(not self.default_on)
-        self.solo.setChecked(False)
+        self.solo.setChecked(self.default_picked)
         for w in (self.volume, self.mute, self.solo):
             w.blockSignals(False)
         self.set_fx(edits.TrackFx(), emit=False)
         self._shown_on(self.default_on)
+        self._picked_shown(self.default_picked)
+
+    def _picked_shown(self, picked: bool):
+        theme.set_button_icon(self.solo, "headphones", "accent" if picked else "auto")
+        self.solo.setToolTip(
+            tr("{title} is picked: only the tracks picked are heard. Click to leave it out; Ctrl+click to hear it "
+               "alone", title=self.title) if picked else
+            tr("Pick {title}: only the tracks picked are heard (\"Selected\" above the tracks). Ctrl+click: {title} "
+               "alone", title=self.title))
 
     def _vol(self, v: int):
         self.pct.setText(f"{v}%")
@@ -612,11 +643,19 @@ class TrackMixer(QWidget):
         self.reset_btn = button(tr("Reset sound"), "ghost", "refresh")
         self.reset_btn.setToolTip(tr("Every track back as it was recorded"))
         self.reset_btn.clicked.connect(self.reset)
+        # what's heard: every track that isn't muted, or only those picked with their headphones
+        self.hear = Segmented([tr("All tracks"), tr("Selected")], snug=True, whole=True, icons=["layers", "headphones"])
+        self.hear.setAccessibleName(tr("Tracks heard"))
+        self.hear.setToolTip(tr("All tracks: every track that isn't muted is heard.\nSelected: only the tracks picked "
+                                "with their headphones button."))
+        self.hear.changed.connect(self._hear_chosen)
+        self._last_picked: set = set()         # the tracks picked before All tracks was chosen, for Selected again
+        self._hint = ""
         self._note()
 
     # building
-    def _row(self, i: int, title: str, role: str, ic, on: bool = True, vol: int = 100) -> TrackRow:
-        r = TrackRow(self.tv, i, title, role, ic, on, vol)
+    def _row(self, i: int, title: str, role: str, ic, on: bool = True, vol: int = 100, picked: bool = False) -> TrackRow:
+        r = TrackRow(self.tv, i, title, role, ic, on, vol, picked)
         r.changed.connect(self._changed)
         r.soloed.connect(self._solo)
         r.menuWanted.connect(self.menuWanted)
@@ -630,6 +669,7 @@ class TrackMixer(QWidget):
                 w.hide()
                 w.deleteLater()
         self.rows, self.levels = [], []
+        self._last_picked, self._hint = set(), ""
         titles = list(titles if titles is not None else (item.tracks or [])) if item else []
         progs = list(getattr(item, "programs", []) or []) if item else []
         self.n_tracks = len(titles)
@@ -639,8 +679,8 @@ class TrackMixer(QWidget):
             self.mixed = titles.index(VOICES)
         dim = lambda name: theme.icon(name, "dim")          # noqa: E731
 
-        def add(i: int, role: str, ic, on: bool = True):
-            r = self._row(i, titles[i], role, ic, on)
+        def add(i: int, role: str, ic, picked: bool = False):
+            r = self._row(i, titles[i], role, ic, True, 100, picked)
             self.rows.append(r)
             self.body_lay.addWidget(r)
 
@@ -659,8 +699,10 @@ class TrackMixer(QWidget):
             if MIC2 in titles:
                 add(titles.index(MIC2), "mic2", dim("mic"))
         else:
-            for i in range(len(titles)):                    # another program's file: players play the first track
-                add(i, "other", dim("volume"), on=i == 0)
+            # another program's file: its tracks may each hold all of it (OBS's first track has everything, the
+            # others parts of it), so it starts as players play it, the first track picked; All tracks hears them all
+            for i in range(len(titles)):
+                add(i, "other", dim("volume"), picked=i == 0 and len(titles) > 1)
         self._number()
         self.setVisible(len(titles) >= 1)
         self._changed()
@@ -719,7 +761,8 @@ class TrackMixer(QWidget):
 
     def music_gain(self) -> float:
         r = self.music_row
-        if r is None or not r.on or any(x.solo.isChecked() for x in self.rows):
+        picked = self.picked()
+        if r is None or not r.on or (picked is not None and r not in picked):
             return 0.0
         return r.gain
 
@@ -750,31 +793,34 @@ class TrackMixer(QWidget):
     def is_default(self) -> bool:
         return self.tracks_default() and self.music is None
 
+    def picked(self) -> list[TrackRow] | None:
+        """The tracks picked with their headphones (only those are heard then: Selected), or None (All tracks)."""
+        return [r for r in self._all_rows() if r.picked] or None
+
     def heard(self) -> list[tuple[int, float]]:
-        """The tracks heard, each with its volume (1.0 as recorded)."""
-        if self.music_row is not None and self.music_row.solo.isChecked():
-            return []
-        solo = [r for r in self.rows if r.solo.isChecked()]
-        if solo:
-            return [(r.index, r.gain) for r in solo if r.gain > 0]
+        """The tracks heard, each with its volume (1.0 as recorded): every track that isn't muted, or (Selected) those
+        picked that aren't. A muted track is never heard, picked or not. A program's track is in PC sound, so PC sound
+        heard brings it once: picking both doesn't double it, and a program changed (turned up, down or off) makes PC
+        sound out of the programs' tracks, as recording does."""
+        picked = self.picked()
+        rows = [r for r in self.rows if picked is None or r in picked]
         out = []
         if not self.known:
-            out = [(r.index, r.gain) for r in self.rows if r.on]
+            out = [(r.index, r.gain) for r in rows if r.on]
         else:
             pc = self._role("system") or self._role("mixed")
-            progs = self._programs()
-            if pc is not None:
-                if pc.on:
-                    if pc.role == "system" and self.programs_changed():
-                        out += [(r.index, r.gain * pc.gain) for r in progs if r.on]
-                    else:
-                        out.append((pc.index, pc.gain))
+            progs = [r for r in self._programs() if r.on] if pc is None or pc.on else []    # in PC sound: off with it
+            if pc is not None and pc in rows and pc.on:
+                if pc.role == "system" and self.programs_changed():
+                    out += [(r.index, r.gain * pc.gain) for r in progs]
+                else:
+                    out.append((pc.index, pc.gain))
             else:
-                out += [(r.index, r.gain) for r in progs if r.on]
+                out += [(r.index, r.gain) for r in progs if r in rows]          # a program picked without PC sound
             for role in ("card", "mic", "mic2"):
-                mic = self._role(role)
-                if mic is not None and mic.on:
-                    out.append((mic.index, mic.gain))
+                r = self._role(role)
+                if r is not None and r in rows and r.on:
+                    out.append((r.index, r.gain))
         return [(i, g) for i, g in out if g > 0]
 
     def export_fx(self, combine: bool = True) -> dict:
@@ -855,28 +901,59 @@ class TrackMixer(QWidget):
         return text
 
     # changes
-    def _solo(self, row: TrackRow, on: bool):
-        if on:
+    @staticmethod
+    def _set_picked(r: TrackRow, on: bool):
+        r.solo.blockSignals(True)
+        r.solo.setChecked(on)
+        r.solo.blockSignals(False)
+        r._picked_shown(on)
+
+    def _solo(self, row: TrackRow, on: bool, alone: bool):
+        """A track's headphones clicked: picked to be heard with the others picked, or left out; with Ctrl, heard
+        alone (the others unpicked)."""
+        if alone:
             for r in self._all_rows():
-                if r is not row and r.solo.isChecked():
-                    r.solo.blockSignals(True)
-                    r.solo.setChecked(False)
-                    r.solo.blockSignals(False)
+                self._set_picked(r, r is row)
+        self._hint = ""
         self._changed()
+
+    def _hear_chosen(self, i: int):
+        """All tracks / Selected chosen. All tracks lets go of the tracks picked (kept, so Selected brings them back)."""
+        if self._syncing:
+            return
+        picked = self.picked()
+        if i == 0 and picked:
+            self._last_picked = {r.index for r in picked}
+            for r in picked:
+                self._set_picked(r, False)
+        elif i == 1 and not picked:
+            back = [r for r in self._all_rows() if r.index in self._last_picked]
+            if not back:
+                self._hint = tr("Pick the tracks to hear with their headphones button.")
+            for r in back:
+                self._set_picked(r, True)
+        self._changed()
+
+    _syncing = False
 
     def _changed(self):
         pc = self._role("system")
         if pc is not None:
             for r in self._programs():
                 r.setEnabled(pc.on)         # as on the Capture page: no PC sound, none of the programs in it
+        self._syncing = True
+        self.hear.set_current(1 if self.picked() else 0)
+        self._syncing = False
         self.reset_btn.setVisible(bool(self.rows) and not self.tracks_default())
         self._note()
+        self._hint = ""                     # said once: the next change takes it away
         self.changed.emit()
 
     def _note(self):
-        text = ""
+        text = self._hint
         pc = self._role("system")
-        if pc and pc.on and self.programs_changed() and not any(r.solo.isChecked() for r in self._all_rows()):
+        picked = self.picked()
+        if not text and pc and pc.on and self.programs_changed() and (picked is None or pc in picked):
             text = (tr("While a program is turned up, down or muted, PC sound is made of the programs' own tracks: "
                     "Windows' own sounds (notifications) and programs without a track are left out."))
         self.note.setText(text)
@@ -980,9 +1057,11 @@ class Editor(QWidget, EditorExtras):
         self.folder_btn.clicked.connect(lambda: self.item and show_in_folder(self.item.path))
         self.copy_btn = theme.icon_button("copy", tr("Copy the file, to paste in a chat or folder (Ctrl+C)"), 16)
         self.copy_btn.clicked.connect(self._copy)
+        self.phone_btn = theme.icon_button("phone", tr("Send to your phone"), 16)
+        self.phone_btn.clicked.connect(lambda: self.item and phone.send(self.window(), self.item.path, self.item.thumb))
         self.delete_btn = theme.icon_button("delete", tr("Delete (Del)"), 16)
         self.delete_btn.clicked.connect(lambda: self.item and self.deleteRequested.emit(self.item.path))
-        for b in (self.star_btn, self.rename_btn, self.copy_btn, self.folder_btn, self.delete_btn):
+        for b in (self.star_btn, self.rename_btn, self.copy_btn, self.phone_btn, self.folder_btn, self.delete_btn):
             sl.addWidget(b)
         root.addWidget(strip)
         self.strip = strip
@@ -1106,7 +1185,7 @@ class Editor(QWidget, EditorExtras):
         bar.setObjectName("timelineBar")
         bar.setFixedHeight(38)
         bl = QHBoxLayout(bar)
-        bl.setContentsMargins(8, 4, 10, 4)
+        bl.setContentsMargins(8, 4, 8, 4)
         bl.setSpacing(2)
         self.snap_btn = tl.tool_button("magnet", "", checkable=True)
         self.snap_btn.setChecked(bool(settings["editor_snap"]))
@@ -1129,21 +1208,23 @@ class Editor(QWidget, EditorExtras):
         self.fit_btn.clicked.connect(self.tv.fit)
         self.zoom_in_btn = tl.tool_button("zoom_in", "")
         self.zoom_in_btn.clicked.connect(lambda: self.tv.zoom_by(1.5))
+        # (in the smallest window, in the longest language, all of it fits with the words folded away: 492 px of 497)
         for w in (self.snap_btn, self.marker_btn):
             bl.addWidget(w)
-        bl.addSpacing(8)
+        bl.addSpacing(6)
         for w in (self.cut_btn, self.leave_btn, self.del_btn):
             bl.addWidget(w)
-        bl.addSpacing(8)
+        bl.addSpacing(6)
         for w in (self.undo_btn, self.redo_btn):
             bl.addWidget(w)
         bl.addStretch(1)
         for w in (self.zoom_out_btn, self.fit_btn, self.zoom_in_btn):
             bl.addWidget(w)
-        bl.addSpacing(10)
+        bl.addSpacing(8)
+        bl.addWidget(self.mixer.hear)
         bl.addWidget(self.mixer.music_btn)
         bl.addWidget(self.mixer.reset_btn)
-        self._bar_fit = WordsWhenRoom(bar, (self.mixer.music_btn, self.mixer.reset_btn))
+        self._bar_fit = WordsWhenRoom(bar, (self.mixer.hear, self.mixer.music_btn, self.mixer.reset_btn))
         self.timeline =tl.TimelinePanel(self.tv, settings, self.mixer, bar)
         self.timeline.setMinimumHeight(tl.RULER_H + tl.VIDEO_H + tl.ZOOM_H + 38 + 20)
         self.split.addWidget(self.timeline)
@@ -1647,7 +1728,7 @@ class Editor(QWidget, EditorExtras):
         self._ready.emit(show_strip)
         n = len(self.tracks) if self.item and self.item.path == path else 0
         if n >= 1:
-            levels = exporter.track_levels(path, n)
+            levels = exporter.track_levels(path, n, dur)
             self._ready.emit(lambda: self.item and self.item.path == path and self.mixer.set_levels(levels))
 
     def _fill_tracks(self, item):
@@ -2161,7 +2242,7 @@ class Editor(QWidget, EditorExtras):
             zoom = edit.zoom
             if zoom and edit.zoom_move:
                 out_t = self.seq.to_out(rec_t) if self.seq.pieces else rec_t
-                zoom = (edits.zoom_at_time(edit, float(out_t or 0.0), kept), zoom[1], zoom[2])
+                zoom = edits.zoom_now(edit, float(out_t or 0.0), kept)
             zr = edits.zoom_rect(zoom, W, H)
             if zr:
                 x0, y0, w0, h0 = (float(v) for v in zr)
@@ -2385,6 +2466,7 @@ class Editor(QWidget, EditorExtras):
         self._start(_replace(job, dest=path))
 
     def _start(self, job: exporter.Job):
+        self._saving = job
         self.status.show()
         self.bar.show()
         self.bar.setValue(0)
@@ -2430,6 +2512,10 @@ class Editor(QWidget, EditorExtras):
                 self._said(tr("Saved as {name} ({size_text})", name=Path(path).name, size_text=size_text(size)), "good")
             for w in self.res_row:
                 w.show()
+            job = getattr(self, "_saving", None)
+            if job is not None and len(saved) == 1:     # Save as: the controller's changes go with the copy
+                padlog.write(saved[0], self._inputs_after(padlog.read(job.source), job, self.exporter.made_parts,
+                                                          saved[0]))
             for p in saved:
                 self.library.add(p)
         else:
@@ -2446,7 +2532,8 @@ class Editor(QWidget, EditorExtras):
                 self.view.unload()
         self._said(tr("Putting it in the clip's place…"), "dim")
         self._swap = {"old": old, "final": final, "made": made, "job": job, "here": here, "tries": 0,
-                      "recycled": False, "meta": lib.read_meta(old), "parts": self.exporter.made_parts}
+                      "recycled": False, "meta": lib.read_meta(old), "parts": self.exporter.made_parts,
+                      "inputs": padlog.read(old)}
         QTimer.singleShot(150, self._swap_try)
 
     def _swap_try(self):
@@ -2469,17 +2556,13 @@ class Editor(QWidget, EditorExtras):
         self._replacing = None
         self._save_tl.stop()                    # the timeline's edits are in the file now: not kept for it again
         if os.path.normcase(final) != os.path.normcase(old):
-            side = old + ".json"
-            if os.path.exists(side):
-                try:
-                    os.replace(side, final + ".json")
-                except OSError:
-                    pass
+            lib.move_notes(old, final)
             if os.path.normcase(old) in self.library.stars:
                 self.library.stars.discard(os.path.normcase(old))
                 self.library.set_star(final, True)
             self.library.moved(old, final)
         lib.write_meta(final, **self._notes_after(st["meta"], st["job"], st["parts"], final))
+        padlog.write(final, self._inputs_after(st["inputs"], st["job"], st["parts"], final))
         self.library.remove(old)
         self.library.add(final)
         size = os.path.getsize(final) if os.path.exists(final) else 0
@@ -2518,17 +2601,29 @@ class Editor(QWidget, EditorExtras):
         self._said(text, "bad")
         self._save_ui()
 
-    def _notes_after(self, meta: dict, job: exporter.Job, made: list | None, path: str) -> dict:
-        """The clip's notes for what it is now. Its pieces, In and Out are in the file itself, so the timeline starts
-        afresh; markers, the card's moment and captions move to where their moments are now (and go if those were
-        cut); the tracks' names stay only if every track was kept as it was. made: where the parts really started
-        (Same quality starts on a key picture; None: one part, from the key picture before it, found by its length)."""
+    @staticmethod
+    def _saved_parts(job: exporter.Job, made: list | None, path: str) -> tuple[list, float]:
+        """The parts of the clip in the file saved, and its speed. made: where the parts really started (Same quality
+        starts on a key picture; None: one part, from the key picture before it, found by its length)."""
         parts = list(made or job.parts)
         if made is None and job.preset == "copy" and len(parts) == 1:
             a, b = parts[0]
             got = float(lib.probe(path).get("duration") or 0.0)
             parts = [(max(0.0, a - max(0.0, got - (b - a))), b)] if got else parts
-        speed = job.speed if job.preset != "copy" else 1.0
+        return parts, (job.speed if job.preset != "copy" else 1.0)
+
+    def _inputs_after(self, data: dict | None, job: exporter.Job, made: list | None, path: str) -> dict | None:
+        """The controller's changes in the file saved: none if it's sound only, or if they're drawn on it now."""
+        if not data or job.preset == "audio" or (job.edit.inputs is not None and job.preset != "copy"):
+            return None
+        parts, speed = self._saved_parts(job, made, path)
+        return padlog.cut(data, parts, speed)
+
+    def _notes_after(self, meta: dict, job: exporter.Job, made: list | None, path: str) -> dict:
+        """The clip's notes for what it is now. Its pieces, In and Out are in the file itself, so the timeline starts
+        afresh; markers, the card's moment and captions move to where their moments are now (and go if those were
+        cut); the tracks' names stay only if every track was kept as it was."""
+        parts, speed = self._saved_parts(job, made, path)
 
         def moved(t):
             at = 0.0
@@ -2605,12 +2700,7 @@ def rename_file(library, old: str, new: str) -> bool:
         os.replace(old, new)
     except OSError:
         return False
-    side = old + ".json"
-    if os.path.exists(side):
-        try:
-            os.replace(side, new + ".json")
-        except OSError:
-            pass
+    lib.move_notes(old, new)
     if os.path.normcase(old) in library.stars:
         library.stars.discard(os.path.normcase(old))
         library.set_star(new, True)
@@ -2964,6 +3054,8 @@ class ClipsPage(QWidget):
         a_open = m.addAction(theme.icon("play"), tr("Open"))
         a_open.setEnabled(one)
         a_folder = m.addAction(theme.icon("folder"), tr("Show in folder"))
+        a_phone = m.addAction(theme.icon("phone"), tr("Send to your phone…"))
+        a_phone.setEnabled(one)
         k = lambda key: "\t" + hotkeys.tip(self.s, key) if self.s[key] else ""   # noqa: E731
         a_copy = m.addAction(theme.icon("copy"), tr("Copy") + ("" if one else f" {len(paths)} files") + k("key_clips_copy"))
         joinable = self._joinable(paths)
@@ -3010,6 +3102,8 @@ class ClipsPage(QWidget):
             self.goOpen.emit(item.path)
         elif got is a_folder:
             show_in_folder(item.path)
+        elif got is a_phone:
+            self.send_to_phone(item)
         elif got is a_copy:
             self._copy(paths)
         elif got is a_join:
@@ -3136,6 +3230,9 @@ class ClipsPage(QWidget):
         else:
             self.notify(tr("They couldn't be joined. {how}", how=how).strip(), "bad")
 
+    def send_to_phone(self, item):
+        phone.send(self.window(), item.path, item.thumb)
+
     def _copy(self, paths: list[str]):
         if paths:
             copy_file(paths)
@@ -3183,8 +3280,7 @@ class ClipsPage(QWidget):
             ok = QFile.moveToTrash(p)
             ok = ok[0] if isinstance(ok, tuple) else ok
             if ok:
-                side = p + ".json"
-                if os.path.exists(side):
+                for side in lib.notes_of(p):
                     try:
                         os.remove(side)
                     except OSError:

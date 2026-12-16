@@ -73,7 +73,7 @@ class Gamepads(QObject):
         self.update()
 
     def bindings(self) -> dict[str, list[str]]:
-        return {k: split(self.s[k]) for k in self.s.values if k.startswith("pad_") and split(self.s[k])}
+        return {k: split(v) for k, v in self.s.values.items() if k.startswith("pad_") and isinstance(v, str) and split(v)}
 
     def update(self):
         want = self.dll is not None and (self._listening or bool(self.bindings()))

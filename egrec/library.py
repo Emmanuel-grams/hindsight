@@ -133,6 +133,82 @@ def probe(path: str) -> dict:
         return {}
 
 
+_probed_lock = threading.Lock()
+_probed: dict | None = None             # normcased path -> [size, time, what probe() found]
+_probed_new = False
+
+
+def _probed_file() -> Path:
+    return paths.cache_dir() / "probed.json"
+
+
+def probe_kept(path: str, st) -> dict:
+    """probe(), kept for a file until it changes (its size or time). Each start measured every clip again with
+    ffprobe, 0.1-0.2 s each, before the clips could be listed."""
+    global _probed, _probed_new
+    key = os.path.normcase(os.path.abspath(path))
+    with _probed_lock:
+        if _probed is None:
+            try:
+                got = json.loads(_probed_file().read_text(encoding="utf-8"))
+                _probed = got.get("files", {}) if isinstance(got, dict) and got.get("v") == 1 else {}
+            except (OSError, ValueError):
+                _probed = {}
+        hit = _probed.get(key)
+    if isinstance(hit, list) and len(hit) == 3 and hit[0] == st.st_size and hit[1] == st.st_mtime \
+            and isinstance(hit[2], dict):
+        info = dict(hit[2])
+        info["tracks"] = list(info.get("tracks") or [])
+        return info
+    info = probe(path)
+    if info.get("duration"):                # (not one that couldn't be read: perhaps not yet)
+        with _probed_lock:
+            _probed[key] = [st.st_size, st.st_mtime, info]
+            _probed_new = True
+    return info
+
+
+def keep_probed(only: set | None = None):
+    """Writes what probe_kept() knows, if it learned anything; only: the files to keep (all a scan found)."""
+    global _probed_new
+    with _probed_lock:
+        if _probed is None:
+            return
+        if only is not None:
+            gone = [k for k in _probed if k not in only]
+            for k in gone:
+                del _probed[k]
+            _probed_new = _probed_new or bool(gone)
+        if not _probed_new:
+            return
+        f = _probed_file()
+        tmp = f.with_suffix(f".{threading.get_ident()}.tmp")
+        try:
+            tmp.write_text(json.dumps({"v": 1, "files": _probed}), encoding="utf-8")
+            os.replace(tmp, f)
+            _probed_new = False
+        except OSError:
+            pass
+
+
+NOTES = (".json", ".inputs")         # beside a file: its sidecar, and the controller's command history (padlog)
+
+
+def notes_of(path: str) -> list[str]:
+    """The note files beside this one."""
+    return [path + ext for ext in NOTES if os.path.exists(path + ext)]
+
+
+def move_notes(old: str, new: str):
+    """A file's notes follow it to its new name."""
+    for ext in NOTES:
+        if os.path.exists(old + ext):
+            try:
+                os.replace(old + ext, new + ext)
+            except OSError:
+                pass
+
+
 def read_meta(path: str) -> dict:
     """A file's sidecar (path.json): its tracks, markers, programs, and what the editor keeps for it."""
     try:
@@ -209,7 +285,7 @@ def build_item(path: str, kind: str = "clip", st=None) -> Item:
                 item.game = Path(item.game_exe).stem
         except (OSError, ValueError):
             pass
-    info = probe(path) if ext in VIDEO | SOUND else {}
+    info = probe_kept(path, st) if ext in VIDEO | SOUND else {}
     if ext in PICTURE:
         from PySide6.QtGui import QImageReader
         sz = QImageReader(path).size()
@@ -404,6 +480,8 @@ class Library(QObject):
         known = dict(self._known)
         stars = set(self.stars)
 
+        here = {os.path.normcase(os.path.abspath(p)) for p in self._fresh}     # put in by add() meanwhile
+
         def work():
             found = {}
             young = False
@@ -432,6 +510,7 @@ class Library(QObject):
                         item.thumb = make_thumb(e.path, item.kind, item.duration, item.cover)
                     item.starred = os.path.normcase(e.path) in stars
                     found[e.path] = (sig, item)
+            keep_probed({os.path.normcase(os.path.abspath(p)) for p in found} | here)
             self._found.emit((found, young))
 
         threading.Thread(target=work, daemon=True).start()
@@ -469,6 +548,7 @@ class Library(QObject):
                 return
             item = build_item(path, FOLDERS.get(Path(path).parent.name, "clip"), st)
             item.thumb = make_thumb(path, item.kind, item.duration, item.cover)
+            keep_probed()
             self._made.emit(path, ((st.st_size, st.st_mtime), item))
 
         threading.Thread(target=work, daemon=True).start()

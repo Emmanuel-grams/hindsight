@@ -74,7 +74,7 @@ class PieceServer(threading.Thread):
             self._next = self._make(self.n + 1)         # ready before FFmpeg finishes this piece
             parts = []
             while _k.ReadFile(h, buf, len(buf), ctypes.byref(got), None) and got.value:
-                parts.append(buf.raw[:got.value])
+                parts.append(ctypes.string_at(buf, got.value))     # just what came (.raw would copy all 1 MB)
             _k.CloseHandle(h)
             data = b"".join(parts)
             key = str(self.folder / f"seg_{self.n:06d}.ts")

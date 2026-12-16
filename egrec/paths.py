@@ -1,4 +1,4 @@
-"""Where things are: the bundled programs (FFmpeg, libmpv, egcapture.dll), fonts, settings and the user's videos."""
+"""Where things are: the bundled programs (FFmpeg, libmpv, egcore.dll), fonts, settings and the user's videos."""
 from __future__ import annotations
 
 import ctypes

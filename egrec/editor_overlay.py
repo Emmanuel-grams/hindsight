@@ -1,5 +1,6 @@
 """Over the clip editor's picture: the boxes that hide parts of it (drag one to move it, a corner to size it, click
-one to choose it), and the picture put on top, where and as big as the save will have them.
+one to choose it), the picture put on top and the controller's command history, where and as big as the save will
+have them.
 
 It only takes the mouse while the boxes are being placed (Hide parts open); otherwise clicks go to the player."""
 from __future__ import annotations
@@ -29,6 +30,7 @@ class PictureOverlay(QWidget):
         self.editing = False
         self.logo: QPixmap | None = None
         self.logo_where, self.logo_size, self.logo_opacity = "br", 0.15, 0.9
+        self.inputs = None                  # the command history: (lines, kind, padview.Style, padview.Look)
         self._drag = None                   # (what: "move" | corner index, box number, start point, box as it was)
         self.set_editing(False)
         self.setGeometry(view.rect())
@@ -48,6 +50,10 @@ class PictureOverlay(QWidget):
 
     def set_logo(self, pix: QPixmap | None, where: str = "br", size: float = 0.15, opacity: float = 0.9):
         self.logo, self.logo_where, self.logo_size, self.logo_opacity = pix, where, size, opacity
+        self.update()
+
+    def set_inputs(self, inputs):
+        self.inputs = inputs
         self.update()
 
     def picture_rect(self) -> QRectF:
@@ -77,6 +83,13 @@ class PictureOverlay(QWidget):
             p.setOpacity(self.logo_opacity)
             p.drawPixmap(QRectF(x, y, lw, lh), self.logo, QRectF(self.logo.rect()))
             p.setOpacity(1.0)
+        if self.inputs is not None:
+            from . import padview
+            lines, kind, st, look = self.inputs
+            g = padview.geometry(r.width(), r.height(), st)
+            p.save()
+            padview.draw(p, r.left() + g["x"], r.top() + g["y"], g, lines, look, st, kind)
+            p.restore()
         if not self.editing:
             return
         for i, b in enumerate(self.boxes):

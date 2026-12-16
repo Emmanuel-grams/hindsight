@@ -44,7 +44,41 @@ steps, VFR, HDR, the webcam in a corner, GIF and the sharing sizes, upright 9:16
   this PC.
 - **Webcam**: the shapes, border, zoom, mirror, place and keys were checked with a stand-in picture; there's no camera
   on this PC.
-- **Zoom that moves over time** (`L`, under Zoom in): *not built*; the fixed zoom is.
+- **Zoom that moves over time**: under Zoom in, four ways: the whole time, slowly closer over the part, closer at a
+  moment (in 0.4 s), or along points you set on the timeline (up to 60), moving between them a fraction of a pixel at a
+  time (FFmpeg's `perspective`, worked out for each frame).
+- **Better screenshots** (2026-12-16): the whole screen (`Alt+F12`) and an area drawn on the screen (`Alt+Shift+F12`),
+  each copied to the clipboard as well as saved (a setting, on). Taken through Windows Graphics Capture as Windows
+  composes the screen (Desktop Duplication if that can't); a screen in HDR is taken in 16 bits and tone-mapped, so
+  ordinary white stays white and the highlights roll off instead of washing the picture out.
+- **Hide chosen windows** (2026-12-16): covered with a plain colour (not blurred), following each window as it moves and
+  only where it can be seen; FFmpeg draws the boxes and egcore moves them as the windows move. Covering needs the
+  picture on the processor: at 1080p 60 fps, 3 % of a core on the graphics card, 36 % on the processor, the same with
+  covers none of which shows, 56 % with two large ones showing (1.3 million pixels).
+- **Send a clip to your phone** (2026-12-16): a QR code (written in Hindsight, nothing installed) for a page served on
+  the local network only (bound to this PC's address there, only private addresses may ask). The link has a random part,
+  and works while the code is shown, until the clip has been sent once, and for 15 minutes if nobody opens it.
+- **A command history for the controller, and your own button pictures** (2026-12-16): as planned on 2026-12-06.
+  Kept as data (`<video>.inputs` beside each clip, a few KB a minute; cuts, speed, joins and Save over carry it),
+  read by egcore about a thousand times a second while it's on, and drawn by one drawing live over the game, in the
+  editor's player and in saves. Button pictures: built-in sets (Xbox, PlayStation shapes, plain names), words or a
+  picture of your own for any button, sets imported from and exported to a folder or a .zip. Tried with a stand-in
+  controller; there's no real pad, stick or hitbox here.
+- **The person cut-out, lighter** (2026-12-16): the model's first and last steps (the camera's bytes to the model's
+  numbers and back) put into the model itself, so they run on the graphics card, and the helper writes straight into the
+  recording's pipe. At 1280 × 720, 30 fps on an RTX card: 70 % of a core before, about a third of that now.
+- **Sound in Rust** (2026-12-16): `egcore.dll` now holds all of Hindsight's sound: what `egcapture.c` did (devices,
+  captures, meters, spectra, analysis, filters, playback, hearing yourself), ported function by function and compared
+  with the C: the maths, meters, spectra and filters to the bit (millions of cases), captures byte for byte, live. The
+  feeds that write each track into FFmpeg and the programs' mix moved out of Python into it too: a native thread for
+  each track, the mix every 10 ms. Captures, filters and outputs are numbers looked up on every call, so one closed on
+  one thread while another uses it is never freed under it (the 1.1.0 crash). Ten tracks fed, on a quiet PC: 3.6 to
+  4.0 % of a core in Python before, 1.3 % now. Found and fixed on the way: the live meter started again from silence
+  every few seconds (its idle test); a sample just under full volume, written back as 16 or 24 bits by the filters,
+  wrapped round to the opposite extreme (a click); the programs' mix kept everything it gave out when nobody read it
+  (about 380 KB a second); infinite samples wrote past the meter's histogram.
+- **Screen capture of our own**: not built. It was to be done only if FFmpeg's stalls turned out to matter, and they've
+  never been reported.
 
 ## Sound when recording
 
@@ -150,20 +184,6 @@ steps, VFR, HDR, the webcam in a corner, GIF and the sharing sizes, upright 9:16
 
 ## Planned, not built yet
 
-Chosen on 2026-12-05, for later (the round of polish asked for first is done, 2026-12-06; the user said to keep
-these planned for now):
-
-- **Better screenshots** `S` to `M`. Both kinds: the whole screen as now (`Alt+F12`), and an area drawn on the screen
-  (a key of its own, as Capture › A part of a screen draws one), each copied to the clipboard as well as saved (a
-  setting). A screen in HDR saved as a PNG that looks right (tone-mapped), not washed out.
-- **Hide chosen windows** `M`. Programs or windows chosen in Settings (Discord, a browser, a password manager) are
-  covered in recordings, clips and screenshots wherever they are: blurred or a plain colour over their place, following
-  them as they move, only the part that's visible (another window on top of them isn't covered). Windows' own
-  "leave this window out of captures" can be set only by the program itself, so Hindsight covers their place instead.
-- **Send a clip to your phone** `M`. A QR code beside a clip; the phone, on the same Wi-Fi, opens a small page served by
-  Hindsight and downloads the clip. Only while the code is shown, a link that works once, on the local network only
-  (nothing goes through a cloud). Windows' firewall asks to allow Hindsight on private networks the first time.
-
 Asked about, kept for later:
 
 - **A program's own sounds apart** `M` to `L` (asked 2026-12-05; kept here, not built). Under a program on the Capture
@@ -179,6 +199,10 @@ Asked about, kept for later:
     streamer's voice from a friend's.
   - First step: during a call with a stream open, list Discord's processes and audio sessions and which of them make
     sound (reading only), to know which case it is.
+- **Screen capture of our own** `L`. FFmpeg's grabbers stall on a still picture for a screen on a second graphics card,
+  and for a single window or a scaled screen on a hardware encoder. Capturing through Windows directly (Desktop
+  Duplication and Windows.Graphics.Capture, in C++ as OBS does), handing frames to the encoder on the card, would end
+  those stalls. Only if they turn out to matter: they've never been reported.
 
 ## Not planned
 
