@@ -21,6 +21,7 @@ from bisect import bisect_left, bisect_right
 from PySide6.QtCore import QObject, QTimer, Signal
 
 from . import egcore
+from .sequence import as_part
 
 UP, DOWN, LEFT, RIGHT = 1, 2, 4, 8
 XBOX = ["A", "B", "X", "Y", "LB", "RB", "LT", "RT", "View", "Menu", "LS", "RS"]     # XInput's buttons, by bit
@@ -275,7 +276,9 @@ def cut(data: dict | None, parts: list[tuple[float, float]], speed: float = 1.0)
     out: list[list] = []
     at = 0.0
     sp = max(0.05, float(speed or 1.0))
-    for a, b in parts:
+    for x in parts:
+        p = as_part(x)
+        a, b = p
         i, j = bisect_right(ts, a), bisect_left(ts, b)
         held: dict[int, list] = {}
         for e in ev[:i]:
@@ -283,9 +286,10 @@ def cut(data: dict | None, parts: list[tuple[float, float]], speed: float = 1.0)
         for dev in devs:                            # what's held as the part starts (let go too: _tidy sorts it out)
             e = held.get(dev, (0, dev, 0, 0))
             out.append([int(round(at * 1000)), dev, e[2], e[3]])
-        for e in ev[i:j]:
-            out.append([int(round((at + (e[0] / 1000 - a) / sp) * 1000)), e[1], e[2], e[3]])
-        at += (b - a) / sp
+        if not p.back and not p.hold:               # (backwards or a still: what was held, as it was)
+            for e in ev[i:j]:
+                out.append([int(round((at + (e[0] / 1000 - a) / p.speed / sp) * 1000)), e[1], e[2], e[3]])
+        at += p.out_len / sp
     out = _tidy(out)
     if not any(e[2] or e[3] for e in out):
         return None

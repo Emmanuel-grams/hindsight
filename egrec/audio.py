@@ -95,6 +95,14 @@ def dll():
             d.fx = True
         except AttributeError:
             d.fx = False
+        try:                        # hearing yourself as the capture's own thread takes the sound (a DLL from before: no)
+            d.egc_listen.argtypes = [c_void_p, c_void_p, c_void_p]
+            d.egc_listen.restype = c_int
+            d.egc_out_wait.argtypes = [c_void_p, c_int]
+            d.egc_out_stats.argtypes = [c_void_p, POINTER(c_int64)]
+            d.listen = True
+        except AttributeError:
+            d.listen = False
         _dll = d
     return _dll
 
@@ -306,11 +314,25 @@ class Capture:
             got = bool(self._h) and dll().egc_spectrum(self._h, n, 0, 0, out, None, cols, fmin, min(fmax, self.rate / 2))
         return list(out) if got else None
 
+    def listen(self, monitor: "Monitor | None", fx: "Fx | None" = None) -> bool:
+        """Hearing it as it comes: each packet the capture takes, through fx's filters (None: as it is), written to
+        monitor by the capture's own thread (the least delay there can be). None stops it. False: this sound helper
+        can't (the page then writes what it reads instead)."""
+        if not listen_possible():
+            return False
+        with self._lock:
+            if not self._h:
+                return False
+            out = monitor.handle if monitor is not None else 0
+            return bool(dll().egc_listen(self._h, out or None, (fx.h if fx is not None and out else 0) or None))
+
     def close(self):
         """Waits for a call under way on another thread, then frees the handle (later calls do nothing)."""
         with self._lock:
             h, self._h = self._h, None
             if h:
+                if listen_possible():
+                    dll().egc_listen(h, None, None)
                 dll().egc_close(h)
 
     def __del__(self):
@@ -583,6 +605,29 @@ def stop_playing():
     dll().egc_play_stop()
 
 
+_heard_here = False
+
+
+def set_heard_here(on: bool):
+    """The Microphone page plays the microphone back (Hear yourself) on Windows' default output, or stopped."""
+    global _heard_here
+    _heard_here = bool(on)
+
+
+def heard_here() -> bool:
+    """The Microphone page is playing the microphone back on Windows' default output: PC sound recorded from it would
+    have the voice in it a second time, unless it leaves Hindsight's own sound out."""
+    return _heard_here
+
+
+def listen_possible() -> bool:
+    """The sound helper can play a capture back from its own thread, packet by packet (Capture.listen)."""
+    try:
+        return bool(getattr(dll(), "listen", False))
+    except OSError:
+        return False
+
+
 def live_possible() -> bool:
     """The sound helper can play a capture back as it comes, and say when programs open sound."""
     try:
@@ -616,6 +661,21 @@ class Monitor:
         with self._lock:
             if self._h:
                 dll().egc_out_volume(self._h, v)
+
+    def wait(self, ms: int):
+        """How much sound comes before it plays (again): 25 ms as opened; a steady writer (Capture.listen) can take
+        less, and is heard sooner."""
+        with self._lock:
+            if self._h and listen_possible():
+                dll().egc_out_wait(self._h, int(ms))
+
+    def stats(self) -> dict:
+        """Frames written and played, times it ran dry while playing, frames waiting."""
+        v = (c_int64 * 4)()
+        with self._lock:
+            if self._h and listen_possible():
+                dll().egc_out_stats(self._h, v)
+        return {"written": v[0], "played": v[1], "gaps": v[2], "waiting": v[3]}
 
     @property
     def handle(self) -> int:

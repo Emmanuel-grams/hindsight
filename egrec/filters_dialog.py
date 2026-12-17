@@ -468,9 +468,10 @@ class FiltersDialog(QDialog):
     # ---------------------------------------------------------------- what it says, and the meter
     def _notes(self):
         notes = []
-        if any(f["on"] and f["kind"] == "noise" for f in self.chain):
-            notes.append(tr("Noise suppression gives the sound out about 11 ms late; it's put back where it belongs, so "
-                         "it stays in time with the picture."))
+        late = F.late_ms(self.chain)
+        if late:
+            notes.append(tr("Noise suppression gives the sound out about {ms} ms late; it's put back where it belongs, "
+                            "so it stays in time with the picture.", ms=round(late)))
         if self.source == "mic":
             mine = [edits.CLEAN_NAME[k] for k in edits.voice_keys(self.s)]
             if mine:

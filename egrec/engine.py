@@ -537,9 +537,11 @@ class AudioHub:
         return out
 
     def _heard_in_pc_sound(self) -> bool:
-        """The microphone is played back (Settings › Sound › Hear my microphone) on the output PC sound is recorded
-        from. PC sound leaves Hindsight's own sound out then, or your voice would be in it twice."""
-        played = (self.s["mic_monitor"] and self.s["mic"]) or (self.s["card_monitor"] and _source_on(self.s, "card"))
+        """The microphone is played back (Settings › Sound › Hear my microphone, or the Microphone page's Hear yourself)
+        on the output PC sound is recorded from. PC sound leaves Hindsight's own sound out then, or your voice would be
+        in it twice."""
+        played = (self.s["mic_monitor"] and self.s["mic"]) or (self.s["card_monitor"] and _source_on(self.s, "card")) \
+            or audio.heard_here()
         if not (played and self.capturing) or not audio.live_possible() or time.monotonic() < self._notme_failed_until:
             return False
         dev = self.s["system_device"]
@@ -1425,6 +1427,10 @@ class Engine(QObject):
         elif now - self._watch_since > 60:
             audio.watch_sessions(True)              # again, to take in outputs plugged in since
             self._watch_since = now
+
+    def sound_changed(self):
+        """Something about what's played back changed (Hear yourself): the sources follow at once, not in 2 s."""
+        self.hub.ensure(self._audio_needed())
 
     def monitor(self, on: bool):
         """Meters are on screen: open the sound even when nothing records."""
@@ -3228,6 +3234,10 @@ class Engine(QObject):
         if out.suffix.lower() == ".m4a":
             args += ["-movflags", "+faststart"]
         if out.suffix.lower() == ".mp4":
+            if sess.form and sess.form[0] == "hevc" and not meta.get("sound_only"):
+                # HEVC marked as Apple's players need it (hvc1): with FFmpeg's hev1, iPhones, Macs and the chat apps
+                # that use their player (Discord's) won't play it
+                args += ["-tag:v", "hvc1"]
             if faststart:
                 args += ["-movflags", "+faststart"]
             else:

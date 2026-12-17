@@ -1,4 +1,5 @@
-"""Filters on each sound going in, like OBS's: noise suppression, a noise gate, a compressor and the rest, in a chain
+"""Filters on each sound going in, like OBS's: noise suppression (steady noise, or anything that isn't a voice, by
+RNNoise's model), a noise gate, a compressor and the rest, in a chain
 of the person's own for PC sound, each microphone, the capture card and each program. They run in the sound helper
 (egcore.dll, native/egcore/src/sound/fx.rs) as the sound is recorded, and change while it runs: nothing restarts,
 instant replay goes on.
@@ -46,6 +47,11 @@ KINDS: dict[str, Kind] = {
     "noise": Kind(tr("Noise suppression"), tr("Takes out steady noise: fans, hiss, hum. It learns the noise as it hears it."),
                   "wave", (Param("db", tr("Suppression level"), -60, 0, 1, -30, "dB",
                                  tr("How far the noise is turned down. Lower takes out more, and can make a voice thin.")),)),
+    "voice": Kind(tr("AI noise suppression"), tr("Takes out what isn't a voice: keyboards, clicks, fans, traffic, "
+                                                  "breathing. A model trained on voices (RNNoise)."), "mic",
+                  (Param("strength", tr("Strength"), 0, 100, 1, 100, "%",
+                         tr("How much of the noise is taken out. Less lets a little of the room through, and can sound "
+                            "more natural.")),)),
     "gate": Kind(tr("Noise gate"), tr("Silence while the sound stays quiet, so the room isn't heard between words."), "mic_off",
                  (Param("open", tr("Open threshold"), -96, 0, 1, -26, "dB", tr("Louder than this, the sound goes through.")),
                   Param("close", tr("Close threshold"), -96, 0, 1, -32, "dB", tr("Quieter than this, it's silenced.")),
@@ -82,10 +88,17 @@ KINDS: dict[str, Kind] = {
     "invert": Kind(tr("Invert polarity"), tr("Turns the wave upside down: for a microphone wired the other way round, or "
                                       "two that cancel each other out."), "refresh"),
 }
-MENU = ["noise", "gate", "expander", "compressor", "limiter", "eq", "lowcut", "highcut", "gain", "invert"]
+MENU = ["noise", "voice", "gate", "expander", "compressor", "limiter", "eq", "lowcut", "highcut", "gain", "invert"]
 SOURCES = {"system": "PC sound", "mic": "Microphone", "mic2": "Second microphone", "card": "Capture card"}
 MIME = "application/x-hindsight-filters"
-LATE_MS = 10.7          # noise suppression's delay at 48 kHz (made up for: the sound is put back where it belongs)
+# how late each kind gives its sound out, ms at 48 kHz (made up for: the sound is put back where it belongs); the sound
+# helper reports the exact frames (egc_fx_set)
+LATE_MS = {"noise": 10.7, "voice": 20.0}
+
+
+def late_ms(filters: list[dict]) -> float:
+    """How much later the filters that are on give the sound out, ms (about: at 48 kHz)."""
+    return sum(LATE_MS.get(f.get("kind", ""), 0.0) for f in filters if f.get("on", True))
 
 
 def source_name(source: str, programs: dict | None = None) -> str:

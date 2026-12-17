@@ -750,6 +750,10 @@ pub(crate) struct Capture {
     running: AtomicBool,
     stop: Event,
     thread: Mutex<Option<JoinHandle<()>>>,
+    /// hearing yourself (egc_listen): each packet, as it comes, through a filter chain (fx.rs's handle, 0 for none)
+    /// to an output (playback.rs's egc_out_*, 0: off)
+    tap_out: AtomicUsize,
+    tap_fx: AtomicUsize,
 }
 
 static CAPTURES: RwLock<BTreeMap<usize, Arc<Capture>>> = RwLock::new(BTreeMap::new());
@@ -789,6 +793,8 @@ impl Capture {
             running: AtomicBool::new(false),
             stop,
             thread: Mutex::new(None),
+            tap_out: AtomicUsize::new(0),
+            tap_fx: AtomicUsize::new(0),
         }
     }
 
@@ -841,6 +847,30 @@ impl Capture {
     #[allow(dead_code)]
     pub(crate) fn running(&self) -> bool {
         self.running.load(Ordering::Relaxed)
+    }
+
+    /// A packet heard at once (egc_listen): copied (zeros for a silent one), run through the filters, written to the
+    /// output, on the capture's own thread, so it plays as soon after it came as it can. A chain or an output closed
+    /// meanwhile is simply not found (their handles are looked up, never held).
+    fn hear(&self, fmt: &Format, src: Option<&[u8]>, n: usize, buf: &mut Vec<u8>) {
+        let bytes = n * fmt.align.max(0) as usize;
+        buf.clear();
+        if buf.try_reserve(bytes).is_err() {
+            return;
+        }
+        if let Some(b) = src {
+            buf.extend_from_slice(&b[..bytes.min(b.len())]);
+        }
+        buf.resize(bytes, 0);
+        let (frames, ch, bits, flt) = (n as i32, fmt.channels, fmt.bits, fmt.float as i32);
+        let fx = self.tap_fx.load(Ordering::Relaxed);
+        if fx != 0 {
+            unsafe { super::fx::egc_fx_run(fx as *mut c_void, buf.as_mut_ptr(), frames, ch, bits, flt) };
+        }
+        let out = self.tap_out.load(Ordering::Relaxed);
+        if out != 0 {
+            unsafe { super::playback::egc_out_write(out as *mut c_void, buf.as_ptr(), frames, ch, bits, flt) };
+        }
     }
 
     /// Someone asks for the meter or the spectrum (under the metering lock): measuring goes on, or starts again from
@@ -1182,6 +1212,7 @@ fn pump(cap: &Capture, s: &Session, loopback: bool, ev: HANDLE) {
     let mut frames = 0i64; // only this thread changes it: its own copy, to read without the lock
     let mut first_time = -1.0f64;
     let mut conv: Vec<f64> = Vec::new();
+    let mut heard: Vec<u8> = Vec::new(); // a packet on its way to be heard (and filtered first)
     let mut hr;
     loop {
         if unsafe { WaitForMultipleObjects(2, waits.as_ptr(), 0, 10) } == WAIT_OBJECT_0 {
@@ -1237,6 +1268,9 @@ fn pump(cap: &Capture, s: &Session, loopback: bool, ev: HANDLE) {
                 st.put(src, bytes as i64);
             }
             cap.feed(&fmt, &mut conv, src, n as usize);
+            if cap.tap_out.load(Ordering::Relaxed) != 0 {
+                cap.hear(&fmt, src, n as usize, &mut heard);
+            }
             let _ = unsafe { (vt.ReleaseBuffer)(raw, n) };
             if fmt.mode == 2 {
                 break;
@@ -1511,6 +1545,19 @@ pub unsafe extern "C" fn egc_spectrum(h: *mut c_void, n: i32, chan: i32, win: i3
         let out = unsafe { std::slice::from_raw_parts_mut(out, cols as usize) };
         let out2 = (!out2.is_null()).then(|| unsafe { std::slice::from_raw_parts_mut(out2, cols as usize) });
         super::dsp::ana_core(&tmp, n as i32, c.format().rate, chan, win, true, out, out2, cols, fmin, fmax) as i32
+    })
+}
+
+/// Hearing yourself as the sound comes: each packet the capture takes is run through the filter chain fx (egc_fx_new's
+/// handle; null for none) and written to the output out (egc_out_open's; null: stop). On the capture's own thread,
+/// packet by packet, so it's heard as soon as can be. Returns 1, or 0 for a capture that isn't open.
+#[no_mangle]
+pub extern "C" fn egc_listen(h: *mut c_void, out: *mut c_void, fx: *mut c_void) -> i32 {
+    guard(0, || {
+        let Some(c) = capture(h as usize) else { return 0 };
+        c.tap_fx.store(fx as usize, Ordering::Relaxed);
+        c.tap_out.store(out as usize, Ordering::Relaxed);
+        1
     })
 }
 

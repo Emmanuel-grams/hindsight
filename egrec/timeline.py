@@ -9,6 +9,7 @@ TimeView holds the state and does what the mouse asks; the widgets draw it."""
 from __future__ import annotations
 
 import math
+from pathlib import Path
 
 from PySide6.QtCore import QEvent, QObject, QPointF, QRect, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QCursor, QIcon, QIconEngine, QPainter, QPainterPath, QPen, QPixmap
@@ -197,14 +198,16 @@ class TimeView(QObject):
     message = Signal(str, str)          # (text, role) for the editor's toast
     contextWanted = Signal(object, int, float, object)     # lane, piece, timeline time, where on screen
     musicMoved = Signal(float)          # the music's lane dragged: where it starts in the saved file
+    soundMoved = Signal(int, float)     # a sound effect dragged: which, where it starts in the saved file
+    soundMenu = Signal(int, object)     # a sound effect right-clicked: which, where on screen
 
     def __init__(self, settings):
         super().__init__()
         self.s = settings
         self.seq = sq.Sequence()
         self.history = sq.History()
-        self.extra_get = lambda: None   # what else Undo keeps (the editor's tracks' changes)
-        self.extra_set = lambda v: None
+        self.extra_get = lambda: None   # what else Undo keeps (the editor's tracks' changes, the look)
+        self.extra_set = lambda v, what="": None    # what: the change being undone or redone ("" for none)
         self.pps = 10.0                 # pixels a second
         self.left = 0.0                 # the time at the lanes' left edge
         self.width = 600
@@ -347,10 +350,10 @@ class TimeView(QObject):
     def state(self) -> tuple:
         return self.seq.state(), self.extra_get()
 
-    def restore(self, st: tuple):
+    def restore(self, st: tuple, what: str = ""):
         seq_state, extra = st
         self.seq.restore(seq_state)
-        self.extra_set(extra)
+        self.extra_set(extra, what)
 
     def commit(self, before: tuple, what: str):
         """After a change: kept for Undo when something really changed."""
@@ -379,7 +382,7 @@ class TimeView(QObject):
             self.message.emit(tr("Nothing to undo."), "dim")
             return
         what = self.history.redo_name()
-        self.restore(st)
+        self.restore(st, what)
         self._after_history(tr("Undone: {lower}.", lower=what.lower()))
 
     def redo(self):
@@ -388,7 +391,7 @@ class TimeView(QObject):
             self.message.emit(tr("Nothing to redo."), "dim")
             return
         what = self.history.undo_name()
-        self.restore(st)
+        self.restore(st, what)
         self._after_history(tr("Redone: {lower}.", lower=what.lower()))
 
     def _after_history(self, text: str):
@@ -458,7 +461,7 @@ class TimeView(QObject):
     def trim_to_playhead(self, start: bool) -> bool:
         """Q: the piece at the playhead loses what's before the playhead; W: what's after it (the rest moves up)."""
         seq = self.seq
-        i, src = seq.src_at(self.pos)
+        i, _src = seq.src_at(self.pos)
         if i < 0:
             return False
         s, e = seq.span(i)
@@ -466,7 +469,7 @@ class TimeView(QObject):
             if self.pos - s < seq.min:
                 self.message.emit(tr("The playhead is at the piece's start: nothing before it to trim."), "warn")
                 return False
-            ok = self.do(tr("Trim the start"), lambda: seq.trim_start(i, src))
+            ok = self.do(tr("Trim the start"), lambda: seq.trim_start_len(i, e - self.pos))
             if ok:
                 self.pos = s
                 self.seek.emit(s)
@@ -474,7 +477,7 @@ class TimeView(QObject):
         if e - self.pos < seq.min:
             self.message.emit(tr("The playhead is at the piece's end: nothing after it to trim."), "warn")
             return False
-        return self.do(tr("Trim the end"), lambda: seq.trim_end(i, src))
+        return self.do(tr("Trim the end"), lambda: seq.trim_end_len(i, self.pos - s))
 
     def extract(self) -> bool:
         seq = self.seq
@@ -698,14 +701,12 @@ class TimeView(QObject):
         if op == "trim_out":
             i = d["i"]
             edge, snapped = self.snapped(t + d["off"], d["targets"])
-            p = seq.pieces[i]
-            seq.trim_end(i, p.a + (edge - d["s"]))
+            seq.trim_end_len(i, edge - d["s"])        # (as long as it plays: a slowed piece takes less of the recording)
             self.guide = (seq.span(i)[1], "snap" if snapped else "edge")
         elif op == "trim_in":
             i = d["i"]
             moved, snapped = self.snapped(d["s"] + (t - d["t0"]), d["targets"])
-            p = seq.pieces[i]
-            seq.trim_start(i, p.a + (moved - d["s"]))
+            seq.trim_start_len(i, seq.pieces[i].length - (moved - d["s"]))
             self.guide = (d["s"], "snap" if snapped else "edge")
         elif op == "roll":
             cut, snapped = self.snapped(t + d["off"], d["targets"])
@@ -950,7 +951,7 @@ class VideoLane(Lane):
             x = r.left()
             while x < r.right():
                 if x + want >= 0 and x <= self.width():
-                    src = piece.a + (tv.t(x + want / 2) - s)
+                    src = piece.src(tv.t(x + want / 2) - s)
                     j = max(0, min(tv.strip_n - 1, int(src / tv.strip_each)))
                     p.drawPixmap(QRectF(x, r.top(), want, r.height()), strip,
                                  QRectF(j * tile_w, 0, tile_w, strip.height()))
@@ -967,6 +968,26 @@ class VideoLane(Lane):
             p.drawRoundedRect(lab, 4, 4)
             p.setPen(QPen(QColor(235, 235, 240), 1))
             p.drawText(lab, int(Qt.AlignmentFlag.AlignCenter), text)
+            how = piece_how(piece)
+            if how:                                         # how it plays, when not as recorded
+                w2 = p.fontMetrics().horizontalAdvance(how) + 10
+                if lab.right() + 6 + w2 <= r.right() - 4:
+                    lab2 = QRectF(lab.right() + 4, lab.top(), w2, 15)
+                    p.setPen(Qt.PenStyle.NoPen)
+                    p.setBrush(QColor(255, 122, 61, 210))
+                    p.drawRoundedRect(lab2, 4, 4)
+                    p.setPen(QPen(QColor(23, 18, 15), 1))
+                    p.drawText(lab2, int(Qt.AlignmentFlag.AlignCenter), how)
+
+
+def piece_how(piece) -> str:
+    """How a piece plays, said short ("" as recorded): "0.5×", "Backwards", "Still"…"""
+    if piece.hold:
+        return tr("Still")
+    bits = [tr("Backwards")] if piece.back else []
+    if piece.speed != 1:
+        bits.append(f"{piece.speed:g}×")
+    return " · ".join(bits)
 
 
 class AudioLane(Lane):
@@ -1012,6 +1033,8 @@ class AudioLane(Lane):
         while x < end:
             t0 = src_of(tv.t(x))
             t1 = src_of(tv.t(x + 2))
+            if t0 is not None and t1 is not None and t1 < t0:   # (a piece played backwards)
+                t0, t1 = t1, t0
             if t0 is not None and t1 is not None and t0 >= 0:
                 i0 = int(t0 / self.step)
                 i1 = max(i0 + 1, int(t1 / self.step))
@@ -1032,12 +1055,15 @@ class AudioLane(Lane):
             self._music(p, r)
             return
         piece = tv.seq.pieces[i]
-        self._bars(p, r, r.left(), r.right(), lambda t: piece.a + (t - s))
+        if piece.hold:                                      # a still: no sound
+            return
+        self._bars(p, r, r.left(), r.right(), lambda t: piece.src(t - s))
         for a, b, g in self.parts:                          # changed parts of this track, where this piece shows them
             lo, hi = max(a, piece.a), min(b, piece.b)
             if hi - lo <= 0.001:
                 continue
-            pr = QRectF(tv.x(s + lo - piece.a), r.top(), max(2.0, (hi - lo) * tv.pps), r.height())
+            x0, x1 = sorted((piece.off(lo), piece.off(hi)))
+            pr = QRectF(tv.x(s + x0), r.top(), max(2.0, (x1 - x0) * tv.pps), r.height())
             if g <= 0:
                 p.fillRect(pr, theme.alpha(k.bad, 0.12))
                 hatch(p, pr, theme.alpha(k.bad, 0.5), 6)
@@ -1104,6 +1130,99 @@ class AudioLane(Lane):
                 self.tv._click_seek(self.tv.t(e.position().x()))
             else:
                 self.tv.musicMoved.emit(self.tv.music_start)
+
+
+class SoundsLane(AudioLane):
+    """The sound effects: each a block where it's heard in the saved file, its name on it; dragged along, it's heard
+    later or earlier; right-clicked, its menu."""
+
+    def __init__(self, tv: TimeView):
+        super().__init__(tv, music=True)
+        self.sounds: list = []                  # [edits.Sound]
+        self._sdrag = None
+
+    def set_sounds(self, sounds: list):
+        self.sounds = list(sounds)
+        self._dirty()
+
+    def _box(self, i: int) -> QRectF | None:
+        snd = self.sounds[i]
+        tv = self.tv
+        t0 = tv.seq.from_out(snd.at) if tv.seq.pieces else snd.at
+        if t0 is None:
+            return None
+        n = snd.length if snd.length > 0 else 1.0
+        x0 = tv.x(t0)
+        return QRectF(x0, 6.5, max(10.0, n * tv.pps), self.height() - 13)
+
+    def content(self, p, r, i, s):
+        k = theme.tokens()
+        f = theme.font("Caption")
+        p.setFont(f)
+        for j in range(len(self.sounds)):
+            box = self._box(j)
+            if box is None or box.right() < 0 or box.left() > self.width():
+                continue
+            col = k.good
+            p.setPen(QPen(theme.alpha(col, .45 if self.off else .9), 1))
+            p.setBrush(theme.alpha(col, .10 if self.off else .22))
+            p.drawRoundedRect(box, 4, 4)
+            if box.width() > 24:
+                p.setPen(QPen(k.text3 if self.off else k.text, 1))
+                name = Path(self.sounds[j].path).stem
+                p.drawText(box.adjusted(6, 0, -4, 0), int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
+                           p.fontMetrics().elidedText(name, Qt.TextElideMode.ElideRight, int(box.width() - 10)))
+
+    def _hit(self, x: float) -> int:
+        for j in range(len(self.sounds) - 1, -1, -1):
+            box = self._box(j)
+            if box is not None and box.left() - 3 <= x <= box.right() + 3:
+                return j
+        return -1
+
+    def mousePressEvent(self, e):
+        tv = self.tv
+        x = e.position().x()
+        j = self._hit(x)
+        if e.button() == Qt.MouseButton.RightButton:
+            if j >= 0:
+                tv.soundMenu.emit(j, e.globalPosition().toPoint())
+            return
+        if e.button() == Qt.MouseButton.LeftButton:
+            if j < 0:
+                tv._click_seek(tv.t(x))
+                return
+            self._sdrag = (j, x, self.sounds[j].at)
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+
+    def mouseMoveEvent(self, e):
+        d = self._sdrag
+        x = e.position().x()
+        if d is None:
+            self.setCursor(Qt.CursorShape.OpenHandCursor if self._hit(x) >= 0 else Qt.CursorShape.ArrowCursor)
+            return
+        j, x0, at0 = d
+        tv = self.tv
+        snd = self.sounds[j]
+        t0 = tv.seq.from_out(at0) if tv.seq.pieces else at0
+        t = max(0.0, (t0 or 0.0) + (x - x0) / tv.pps)
+        new = tv.seq.to_out(t) if tv.seq.pieces else t
+        if new is None:                                 # in a piece left out: the next moment that's saved
+            new = snd.at
+        self.sounds[j] = type(snd)(snd.path, max(0.0, new), snd.gain, snd.length)
+        self._dirty()
+
+    def mouseReleaseEvent(self, e):
+        d, self._sdrag = self._sdrag, None
+        if d is None:
+            return
+        self.setCursor(Qt.CursorShape.OpenHandCursor)
+        j = d[0]
+        if abs(e.position().x() - d[1]) < 3:
+            self.sounds[j] = type(self.sounds[j])(self.sounds[j].path, d[2], self.sounds[j].gain, self.sounds[j].length)
+            self.tv._click_seek(self.tv.t(e.position().x()))
+        else:
+            self.tv.soundMoved.emit(j, self.sounds[j].at)
 
 
 # ---------------------------------------------------------------- the ruler

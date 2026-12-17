@@ -287,6 +287,9 @@ struct Out {
     vol: AtomicI32,   // the volume, in thousandths
     state: AtomicI32, // 0 starting, 1 playing, -1 ended (device gone, or it couldn't open)
     stop: Event,
+    wait_ms: AtomicI32, // how much is let come before playing starts (again): 25, or less for a steady writer
+    played: AtomicI64,  // frames played from the ring
+    gaps: AtomicI64,    // times it ran dry while playing (a writer too slow, or not writing)
 }
 
 struct Monitor {
@@ -415,8 +418,7 @@ fn out_run(o: &Out) {
     let Some(ev) = Event::new(false) else { return };
     let Some(r) = open_render(o.rate, 2, OUT_BUFFER, &ev) else { return };
     let task = mm_task();
-    let (target, most) = (o.rate as i64 * 25 / 1000, o.rate as i64 * 70 / 1000);
-    let (mut primed, mut started) = (false, false);
+    let (mut primed, mut started, mut played) = (false, false, false);
     let waits = [o.stop.0, ev.0];
     o.state.store(1, Ordering::SeqCst);
     loop {
@@ -427,7 +429,14 @@ fn out_run(o: &Out) {
             let mut flags = SILENT;
             if let Some(out) = floats(buf, room as usize * 2) {
                 let g = o.vol.load(Ordering::Relaxed) as f32 / 1000.0;
+                let wait = o.wait_ms.load(Ordering::Relaxed) as i64;
+                let (target, most) = (o.rate as i64 * wait / 1000, o.rate as i64 * (wait + 45) / 1000);
                 let n = take(&mut lock(&o.ring), &mut primed, target, most, room as usize, g, out);
+                o.played.fetch_add(n as i64, Ordering::Relaxed);
+                if played && n < room as usize {
+                    o.gaps.fetch_add(1, Ordering::Relaxed); // silence in the sound once it had begun: a gap heard
+                }
+                played |= n > 0;
                 out[n * 2..].fill(0.0);
                 flags = 0;
             }
@@ -456,7 +465,8 @@ pub extern "C" fn egc_out_open(rate: i32) -> *mut c_void {
         let Some(buf) = zeroed(rate as usize * 2) else { return std::ptr::null_mut() }; // a second
         let Some(stop) = Event::new(true) else { return std::ptr::null_mut() };
         let out = Arc::new(Out { rate, ring: Mutex::new(Ring { buf, size: rate as i64, w: 0, r: 0 }),
-                                 vol: AtomicI32::new(1000), state: AtomicI32::new(0), stop });
+                                 vol: AtomicI32::new(1000), state: AtomicI32::new(0), stop,
+                                 wait_ms: AtomicI32::new(25), played: AtomicI64::new(0), gaps: AtomicI64::new(0) });
         let o = out.clone();
         let Ok(thread) = std::thread::Builder::new().name("egcore monitor".into()).spawn(move || out_thread(o)) else {
             return std::ptr::null_mut();
@@ -508,6 +518,44 @@ pub extern "C" fn egc_out_volume(h: *mut c_void, v: f64) {
     guard((), || {
         if let Some(o) = out_get(h) {
             o.vol.store(thousandths(v), Ordering::Relaxed);
+        }
+    })
+}
+
+/// How much sound the monitor lets come before it plays (again), in ms (5 to 70; 25 when opened). A writer as steady as
+/// the capture's own thread (egc_listen) can take less, and is heard sooner.
+#[no_mangle]
+pub extern "C" fn egc_out_wait(h: *mut c_void, ms: i32) {
+    guard((), || {
+        if let Some(o) = out_get(h) {
+            o.wait_ms.store(ms.clamp(5, 70), Ordering::Relaxed);
+        }
+    })
+}
+
+/// The monitor's numbers into out[4]: frames written, frames played, times the output was given less than it had room
+/// for once sound had begun (a gap heard), frames waiting.
+///
+/// # Safety
+/// out: room for 4 int64s.
+#[no_mangle]
+pub unsafe extern "C" fn egc_out_stats(h: *mut c_void, out: *mut i64) {
+    guard((), || {
+        if out.is_null() {
+            return;
+        }
+        let v = match out_get(h) {
+            Some(o) => {
+                let (w, r) = {
+                    let ring = lock(&o.ring);
+                    (ring.w, ring.r)
+                };
+                [w, o.played.load(Ordering::Relaxed), o.gaps.load(Ordering::Relaxed), w - r]
+            }
+            None => [0; 4],
+        };
+        for (i, x) in v.iter().enumerate() {
+            unsafe { out.add(i).write_unaligned(*x) };
         }
     })
 }

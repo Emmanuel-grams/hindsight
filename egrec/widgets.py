@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from PySide6.QtCore import (QEasingCurve, QEvent, QObject, QPointF, QRectF, QSize, Qt, QTimer, QVariantAnimation,
                             Signal, QPropertyAnimation)
-from PySide6.QtGui import QColor, QFontMetrics, QPainter, QPen
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
 from PySide6.QtWidgets import (QAbstractButton, QCheckBox, QComboBox, QDialog, QFrame, QHBoxLayout, QLabel, QLayout,
                                QLineEdit, QPushButton, QSizePolicy, QSpinBox, QStyle, QStyleOptionButton,
                                QStyleOptionComboBox, QStyleOptionFocusRect, QStylePainter, QVBoxLayout, QWidget,
@@ -550,6 +550,71 @@ class Combo(QComboBox):
                 self.setToolTip(self._tip)
                 self._tip_set = False
         p.drawControl(QStyle.ControlElement.CE_ComboBoxLabel, opt)
+
+
+class FontCombo(Combo):
+    """A font: Hindsight's own first, then every installed and added one, each name shown in its own font. Only the
+    chosen one is listed until the list is opened or the box gets the keyboard (hundreds of fonts: built when
+    wanted, not with the editor)."""
+
+    def __init__(self, name: str, own_label: str, parent=None):
+        super().__init__(parent)
+        self.setAccessibleName(name)
+        self._own_label = own_label
+        self._filled = False
+        self.addItem(own_label, "")
+        self.view().setUniformItemSizes(True)
+
+    def family(self) -> str:
+        return self.currentData() or ""
+
+    def set_family(self, family: str):
+        """Shown as chosen, without a signal (added to the list if it isn't in it yet)."""
+        self.blockSignals(True)
+        i = self.findData(family or "")
+        if i < 0:
+            self._add(family)
+            i = self.count() - 1
+        self.setCurrentIndex(i)
+        self.blockSignals(False)
+
+    def refill(self):
+        """Fonts added: listed again when it's next opened."""
+        self._filled = False
+
+    def _add(self, family: str):
+        from . import fonts
+        self.addItem(family, family)
+        if fonts.readable(family):
+            f = QFont(family)
+            f.setPixelSize(max(12, self.fontMetrics().height() - 2))
+            self.setItemData(self.count() - 1, f, Qt.ItemDataRole.FontRole)
+
+    def fill(self):
+        if self._filled:
+            return
+        from . import fonts
+        cur = self.family()
+        self.blockSignals(True)
+        self.clear()
+        self.addItem(self._own_label, "")
+        for fam in fonts.families():
+            self._add(fam)
+        i = self.findData(cur)
+        if i < 0 and cur:
+            self._add(cur)                          # (a font since uninstalled: still shown as chosen)
+            i = self.count() - 1
+        self.setCurrentIndex(max(0, i))
+        self.blockSignals(False)
+        self._filled = True
+
+    def showPopup(self):
+        self.fill()
+        super().showPopup()
+
+    def focusInEvent(self, e):
+        self.fill()
+        super().focusInEvent(e)
 
 
 class Segmented(QWidget):

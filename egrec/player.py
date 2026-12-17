@@ -53,12 +53,19 @@ def _make_mpv(**options) -> mpv.MPV:
     return m
 
 
-def edl_url(path: str, pieces: list[tuple[float, float]]) -> str:
+def edl_url(path: str, pieces: list) -> str:
     """The pieces of a file played one after another, as one (mpv's EDL): seamless, and exact to the frame at each
-    cut. Its time is the editor's timeline time."""
-    p = path.replace("\\", "/")
-    name = f"%{len(p.encode('utf-8'))}%{p}"
-    return "edl://" + ";".join(f"{name},{a:.6f},{max(0.001, b - a):.6f}" for a, b in pieces)
+    cut. Its time is the editor's timeline time. A piece: (start, end) of the file, or (another file, start, length)
+    (a piece played another way, from a copy made so)."""
+    def name(f: str) -> str:
+        p = f.replace("\\", "/")
+        return f"%{len(p.encode('utf-8'))}%{p}"
+
+    segs = []
+    for x in pieces:
+        f, a, n = (x[0], float(x[1]), float(x[2])) if len(x) == 3 else (path, float(x[0]), float(x[1]) - float(x[0]))
+        segs.append(f"{name(f)},{a:.6f},{max(0.001, n):.6f}")
+    return "edl://" + ";".join(segs)
 
 
 def _num(x) -> float:
@@ -348,6 +355,15 @@ class VideoView(QOpenGLWidget):
         except Exception:
             pass
 
+    def set_sub_font(self, family: str, folder: str = ""):
+        """The captions' font (a line at a time), and the folder of fonts added to Hindsight it may be in."""
+        for name, value in (("sub-fonts-dir", folder), ("sub-font", family or "EG Tessel")):
+            try:
+                if value and str(self.m[name] or "") != value:
+                    self.m[name] = value
+            except Exception:
+                pass
+
     def set_colour(self, bright: int, contrast: int, sat: int):
         """As the saved file's colour will be, near enough (mpv's own scale)."""
         for name, v in (("brightness", bright * 0.25), ("contrast", contrast * 0.5), ("saturation", sat)):
@@ -356,6 +372,17 @@ class VideoView(QOpenGLWidget):
                     self.m[name] = max(-100.0, min(100.0, v))
             except Exception:
                 pass
+
+    def set_zoom(self, factor: float):
+        """The picture shown a little closer (a zoom punch at a cut), 1 as it is."""
+        z = 0.0 if factor <= 1.0005 else __import__("math").log2(factor)
+        if abs(getattr(self, "_zoom", 0.0) - z) < 1e-4:
+            return
+        try:
+            self.m["video-zoom"] = z
+            self._zoom = z
+        except Exception:
+            pass
 
     def set_filters(self, graph: str):
         """Picture filters from libavfilter (a colour look, sharper, parts hidden), "" for none.

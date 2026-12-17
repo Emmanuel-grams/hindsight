@@ -1,5 +1,6 @@
 """Microphone: how it sounds, measured without loss. A live meter and spectrum, a guided test (quiet, then talking) that
-says in everyday words what is right and what to change, and recording the voice exactly as the microphone sends it."""
+says in everyday words what is right and what to change, hearing yourself as you talk (as the microphone sends it, or
+with its filters), and recording the voice exactly as the microphone sends it."""
 from __future__ import annotations
 
 import math
@@ -13,11 +14,12 @@ from PySide6.QtGui import QFontMetrics, QLinearGradient, QPainter, QPainterPath,
 from PySide6.QtWidgets import (QApplication, QFrame, QGridLayout, QHBoxLayout, QLabel, QProgressBar, QScrollArea,
                                QSizePolicy, QVBoxLayout, QWidget)
 
-from . import audio, look
+from . import audio, filters, look
+from .capture_page import VolumeControl
 from .chrome import BAND
 from . import eg_theme as theme
-from .widgets import (PAGE_MOST, Badge, Combo, LevelMeter, PageWidth, RoundAction, Segmented, accent_button, button,
-                      card)
+from .widgets import (PAGE_MOST, Badge, Combo, LevelMeter, PageWidth, RoundAction, Segmented, ToggleSwitch,
+                      accent_button, button, card)
 from .i18n import tr, trn
 
 MODES = [
@@ -26,6 +28,9 @@ MODES = [
     (tr("Exclusive"), tr("Hindsight alone uses the microphone, in its own format, bit for bit. Other apps can't hear it meanwhile.")),
 ]
 QUIET, TALK = 3.0, 8.0
+# hearing yourself: how much sound comes before it plays (ms). Windows sends it in 10 ms packets, so 15 keeps one in
+# hand (10 keeps none, and gaps); one packet more after each gap, up to the most
+HEAR_WAIT, HEAR_STEP, HEAR_WAIT_MOST = 15, 10, 60
 GOOD, WARN, BAD, INFO = "good", "warn", "bad", "info"
 
 
@@ -414,6 +419,14 @@ class MicPage(QWidget):
         self.rec_started = 0.0
         self.rec_path = ""
         self._t0 = 0.0
+        self.mon: audio.Monitor | None = None   # hearing yourself: the output, the capture it plays, the filters
+        self.mon_cap: audio.Capture | None = None
+        self.mon_fx: audio.Fx | None = None
+        self.mon_slow = False                   # written from here (a sound helper without egc_listen), not natively
+        self.mon_retry = 0.0                    # the output went (another default, unplugged): opened again after this
+        self.mon_wait = 0                       # what the output was told to wait (0: not yet)
+        self.mon_gaps = 0
+        self._checked = 0.0
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, BAND, 0, 0)          # nothing scrolls under the window's buttons
         scroll = QScrollArea()
@@ -581,6 +594,48 @@ class MicPage(QWidget):
         ll.addWidget(self.live_spec)
         right.addWidget(lc)
 
+        # ---- hearing yourself, without the test
+        hc, hl = card()
+        hc.setFixedWidth(380)
+        top = QHBoxLayout()
+        ic = QLabel()
+        ic.setPixmap(theme.icon("headphones", "accent").pixmap(20, 20))
+        top.addWidget(ic)
+        top.addWidget(theme.label(tr("Hear yourself"), "Subtitle"))
+        top.addStretch(1)
+        self.hear = ToggleSwitch(name=tr("Hear yourself"))
+        self.hear.toggled.connect(lambda on: self._hear_sync())
+        top.addWidget(self.hear)
+        hl.addLayout(top)
+        about = theme.label(tr("Your microphone in your ears as you talk, while this page is open. Use headphones: "
+                               "from speakers the microphone hears itself and howls."), "Caption", "dim")
+        about.setWordWrap(True)
+        hl.addWidget(about)
+        vrow = QHBoxLayout()
+        vrow.addWidget(theme.label(tr("Volume"), "Body", "dim"))
+        vrow.addStretch(1)
+        self.hear_vol = VolumeControl(tr("Hear yourself"))
+        self.hear_vol.set_value(self._int("mic_hear_volume", 100))
+        self.hear_vol.changed.connect(self._hear_volume)
+        vrow.addWidget(self.hear_vol)
+        hl.addLayout(vrow)
+        self.hear_how = Combo()
+        self.hear_how.setAccessibleName(tr("What you hear"))
+        self.hear_how.addItem(tr("As the microphone sends it"), False)
+        self.hear_how.addItem(tr("With your filters"), True)
+        self.hear_how.setCurrentIndex(1 if settings["mic_hear_filters"] else 0)
+        self.hear_how.currentIndexChanged.connect(self._hear_how_changed)
+        hrow = QHBoxLayout()
+        hrow.addWidget(theme.label(tr("What you hear"), "Body", "dim"))
+        hrow.addWidget(self.hear_how, 1)
+        hl.addLayout(hrow)
+        self.hear_note = theme.label("", "Caption", "dim")
+        self.hear_note.setWordWrap(True)
+        self.hear_note.hide()
+        hl.addWidget(self.hear_note)
+        right.addWidget(hc)
+        settings.changed.connect(self._setting_changed)
+
         # ---- recording the voice
         rc, rcl = card()
         rc.setFixedWidth(380)
@@ -620,6 +675,12 @@ class MicPage(QWidget):
         self._fill_devices()
         self._mode_text()
         self._idle_text()
+
+    def _int(self, key: str, default: int) -> int:
+        try:
+            return max(0, int(self.s[key]))
+        except (TypeError, ValueError):
+            return default
 
     def _num(self, name: str):
         w = QWidget()
@@ -714,6 +775,7 @@ class MicPage(QWidget):
             self.badge.setText(tr("Listening"))
             self.badge.set_role("good")
             self.badge.show()
+            self._hear_sync()
         except audio.CaptureError as e:
             self.cap = None
             msg = str(e)
@@ -729,6 +791,7 @@ class MicPage(QWidget):
 
     def _close(self):
         self._tick.stop()
+        self._hear_stop()
         if self.cap is not None:
             self.cap.close()
             self.cap = None
@@ -749,6 +812,7 @@ class MicPage(QWidget):
 
     def hideEvent(self, e):
         super().hideEvent(e)
+        self._hear_stop()                      # heard only while it's on screen (the switch stays as it was)
         if self.state not in ("quiet", "talk") and self.rec is None:
             self._close()                      # nothing on screen, nothing running: no work at all
 
@@ -758,6 +822,10 @@ class MicPage(QWidget):
         if cap is None:
             return
         data, _ = cap.read()
+        if data and self.mon_slow and self.mon is not None:
+            self.mon.write(self.mon_fx.run(data, cap.channels, cap.bits, cap.is_float) if self.mon_fx else data, cap)
+        if self.hear.isChecked() and time.monotonic() - self._checked > 0.5:
+            self._hear_sync()                  # recording started or stopped, the output went: twice a second
         if data:
             if self.state in ("quiet", "talk"):
                 self.raw += data
@@ -807,6 +875,144 @@ class MicPage(QWidget):
                 self.play_btn.setIcon(theme.icon("play"))
         if not self.isVisible() and self.state not in ("quiet", "talk") and self.rec is None:
             self._close()
+
+    # ---------------------------------------------------------------- hearing yourself
+    def _hear_how_changed(self, i: int):
+        self.s.set("mic_hear_filters", bool(self.hear_how.itemData(i)))
+        self._hear_sync()
+
+    def _hear_volume(self, v: int):
+        self.s.set("mic_hear_volume", int(v))
+        if self.mon is not None:
+            self.mon.volume(min(v, 400) / 100.0)
+
+    def _setting_changed(self, key: str):
+        if key in ("sound_filters", "mic", "mic_monitor", "system_audio", "mic_hear_filters") and self.hear.isChecked():
+            self._hear_sync()
+
+    def _hearing_twice(self) -> tuple[bool, bool]:
+        """While Hindsight records: (Settings › Sound › Hear my microphone already plays the microphone back, PC sound
+        is recorded from where this plays, so it would have the voice in it too)."""
+        hub = self._hub()
+        if hub is None or not getattr(hub, "capturing", False):
+            return False, False
+        if self.s["mic"] and self.s["mic_monitor"]:
+            return True, False
+        left_out = getattr(hub, "_heard_in_pc_sound", None)    # PC sound recorded without Hindsight's own sound
+        try:
+            mine_left_out = bool(left_out()) if callable(left_out) else False
+        except Exception:
+            mine_left_out = False
+        return False, bool(self.s["system_audio"]) and not mine_left_out
+
+    def _hear_sync(self):
+        """Hearing yourself as things are now: started, followed (another microphone, mode, rate, filters, output) or
+        stopped, with a note when it can't or shouldn't."""
+        self._checked = time.monotonic()
+        cap = self.cap
+        note, role = "", "dim"
+        twice, in_pc = self._hearing_twice()
+        want = self.hear.isChecked() and self.isVisible() and cap is not None
+        if want and twice:
+            want = False
+            note, role = tr("Hindsight already plays your microphone back while it records (Settings › Sound › Hear "
+                            "my microphone), so it isn't played twice here."), "warn"
+        if not want:
+            self._hear_stop()
+        else:
+            m = self.mon
+            if m is not None and (self.mon_cap is not cap or m.rate != cap.rate or m.ended()):
+                if m.ended():
+                    self.mon_retry = time.monotonic() + 2.0
+                self._hear_stop()
+                m = None
+            if m is None and time.monotonic() >= self.mon_retry:
+                try:
+                    m = audio.Monitor(cap.rate)
+                except (audio.CaptureError, OSError):
+                    m = None
+                    self.mon_retry = time.monotonic() + 5.0
+                if m is not None:
+                    m.volume(min(self.hear_vol.value, 400) / 100.0)
+                    self.mon, self.mon_cap = m, cap
+                    self.mon_wait, self.mon_gaps = 0, 0
+            if m is None:
+                note, role = tr("Your speakers or headphones can't be opened just now. Trying again…"), "warn"
+            else:
+                self._hear_filters(cap)
+                # as little waiting as plays without gaps: the least to begin with, a little more after each gap (a
+                # microphone sending unevenly; written from here, every frame of the page)
+                gaps = m.stats()["gaps"]
+                least = HEAR_WAIT if not self.mon_slow else 45
+                want = min(HEAR_WAIT_MOST, max(least, self.mon_wait + (HEAR_STEP if gaps > self.mon_gaps else 0)))
+                if want != self.mon_wait:
+                    m.wait(want)
+                self.mon_wait, self.mon_gaps = want, gaps
+                if in_pc:
+                    note, role = tr("Hindsight is recording PC sound, which hears this too: while it's on, your voice "
+                                    "is in clips twice."), "warn"
+                elif self.hear_how.currentData() and not filters.count_on(self.s, "mic"):
+                    note = tr("Your microphone has no filters on. Add them beside it on the main screen.")
+                elif self.hear_how.currentData() and filters.late_ms(filters.chain(self.s, "mic")) >= 1:
+                    note = tr("Noise suppression gives the sound out about {ms} ms late; it's put back where it belongs, "
+                              "so it stays in time with the picture.",
+                              ms=round(filters.late_ms(filters.chain(self.s, "mic"))))
+        self._heard_here(self.mon is not None)
+        if self.hear_note.text() != note:
+            self.hear_note.setText(note)
+        if self.hear_note.property("role") != role:
+            self.hear_note.setProperty("role", role)
+            self.hear_note.style().unpolish(self.hear_note)
+            self.hear_note.style().polish(self.hear_note)
+        self.hear_note.setVisible(bool(note))
+
+    def _hear_filters(self, cap: audio.Capture):
+        """The microphone's filters on what's heard (a chain of its own, changed as they're changed), or none."""
+        spec = filters.spec(filters.chain(self.s, "mic")) if self.hear_how.currentData() else ""
+        fx = self.mon_fx
+        if fx is not None and (not spec or fx.rate != cap.rate):
+            self.mon_fx = None
+            if self.mon_cap is not None:
+                self.mon_cap.listen(self.mon, None)            # no longer used by the capture's thread before it goes
+            fx.close()
+            fx = None
+        if spec and fx is None:
+            try:
+                fx = self.mon_fx = audio.Fx(cap.rate)
+            except OSError:
+                fx = None
+        if fx is not None:
+            fx.set(spec)
+        self.mon_slow = not cap.listen(self.mon, fx)
+
+    def _hear_stop(self):
+        m, cap, fx = self.mon, self.mon_cap, self.mon_fx
+        self.mon = self.mon_cap = self.mon_fx = None
+        self.mon_slow = False
+        if cap is not None:
+            cap.listen(None)                    # the capture's thread lets go of them first
+        if m is not None:
+            m.close()
+        if fx is not None:
+            fx.close()
+        self._heard_here(False)
+
+    def _hub(self):
+        """The engine's sound (what it records now), or None."""
+        return getattr(getattr(self.window(), "engine", None), "hub", None)
+
+    def _heard_here(self, on: bool):
+        """PC sound leaves Hindsight's own sound out while this plays (and records it again after), at once."""
+        if audio.heard_here() == on:
+            return
+        audio.set_heard_here(on)
+        eng = getattr(self.window(), "engine", None)
+        hub = self._hub()
+        if hub is not None and getattr(hub, "capturing", False) and hasattr(eng, "sound_changed"):
+            try:
+                eng.sound_changed()
+            except Exception:
+                pass
 
     # ---------------------------------------------------------------- the test
     def _idle_text(self):

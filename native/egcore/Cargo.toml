@@ -75,3 +75,14 @@ strip = true
 # unwinding stays on: every function Python calls catches a panic and turns it into an error, so a bug here can't
 # take Hindsight down with it
 panic = "unwind"
+
+# RNNoise in Rust (Xiph's voice model, BSD-3-Clause): the "voice" filter, AI noise suppression (sound/voice.rs). Without
+# its command-line tool and its dasp signals.
+[dependencies.nnnoiseless]
+version = "0.5.2"
+default-features = false
+
+# held at the last that links through import libraries (windows-targets 0.52, as windows-sys 0.59): newer ones use
+# raw-dylib (windows-link), which needs dlltool.exe on the PATH with the GNU toolchain. Pulled in by nnnoiseless's FFT.
+[dependencies.parking_lot_core]
+version = "=0.9.10"

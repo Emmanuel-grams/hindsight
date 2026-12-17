@@ -8,6 +8,8 @@
 //!   gain        gain dB
 //!   invert      -
 //!   noise       suppression dB (0 or less): steady noise measured while it runs and taken out (11 ms late; told back)
+//!   voice       strength % (0…100): AI noise suppression, RNNoise (voice.rs): what isn't a voice taken out, the dry
+//!               sound mixed back in by what's left of 100 % (20 ms late at 48 kHz; told back)
 //!   gate        open dB, close dB, attack ms, hold ms, release ms
 //!   expander    ratio, threshold dB, attack ms, release ms, output gain dB
 //!   compressor  ratio, threshold dB, attack ms, release ms, output gain dB
@@ -59,9 +61,10 @@ enum Kind {
     Eq,
     Lowcut,
     Highcut,
+    Voice,
 }
 
-const KINDS: [(&[u8], Kind); 10] = [
+const KINDS: [(&[u8], Kind); 11] = [
     (b"gain", Kind::Gain),
     (b"invert", Kind::Invert),
     (b"noise", Kind::Noise),
@@ -72,6 +75,7 @@ const KINDS: [(&[u8], Kind); 10] = [
     (b"eq", Kind::Eq),
     (b"lowcut", Kind::Lowcut),
     (b"highcut", Kind::Highcut),
+    (b"voice", Kind::Voice),
 ];
 
 // ---- the C runtime's own functions
@@ -425,6 +429,7 @@ struct Fx {
     held: f64,                 // the gate's time held
     open: bool,
     ns: Option<Box<NoiseState>>,
+    ai: Option<Box<super::voice::Voice>>,
 }
 
 impl Fx {
@@ -442,6 +447,7 @@ impl Fx {
             held: 0.0,
             open: false,
             ns: None,
+            ai: None,
         }
     }
 
@@ -459,6 +465,7 @@ impl Fx {
         self.held = o.held;
         self.open = o.open;
         self.ns = o.ns.take();
+        self.ai = o.ai.take();
         o.id = -1;
     }
 
@@ -502,6 +509,7 @@ impl Fx {
                 self.bq[1] = biquad(pass, r, p[0], 1.3066, 0.0, crt);
                 self.nbq = 2;
             }
+            Kind::Voice => self.k[0] = fmin(fmax(p[0], 0.0), 100.0) / 100.0,
             Kind::Invert => {}
         }
     }
@@ -536,6 +544,11 @@ impl Fx {
                         ns_window(s, nc, self.k[0], t);
                         s.fill = 0;
                     }
+                }
+            }
+            Kind::Voice => {
+                if let Some(v) = self.ai.as_deref_mut() {
+                    v.run(x, ch, ch.min(FX_CH), self.k[0] as f32);
                 }
             }
             Kind::Gate => {
@@ -906,7 +919,8 @@ pub extern "C" fn egc_fx_new(rate: i32) -> *mut c_void {
     })
 }
 
-/// The chain from its text (see the top). Returns how late the sound comes out of it, in frames (noise suppression).
+/// The chain from its text (see the top). Returns how late the sound comes out of it, in frames (noise suppression and
+/// the AI's, added up).
 #[no_mangle]
 pub unsafe extern "C" fn egc_fx_set(h: *mut c_void, spec: *const c_char) -> i32 {
     guard(0, || {
@@ -928,6 +942,12 @@ pub unsafe extern "C" fn egc_fx_set(h: *mut c_void, spec: *const c_char) -> i32 
                         f.ns = new_noise();
                     }
                     late += NS_N as i32;
+                }
+                if f.kind == Kind::Voice {
+                    if f.ai.is_none() {
+                        f.ai = super::voice::Voice::new(rate).map(Box::new);
+                    }
+                    late += f.ai.as_ref().map_or(0, |v| v.late() as i32);
                 }
                 f.prepare(rate, crt);
             }

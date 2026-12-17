@@ -161,7 +161,9 @@ The game in these pictures, Starfall Circuit, was made up for them.
   one core while it shows.
 - **Clips page.** Every clip, recording, screenshot, voice take and sound file, with search, filters and stars. Choose
   two or more and join them into one video (as they are when they match, in a moment; encoded again when they don't;
-  with a short crossfade if you like), or save each with one choice (all for Discord, say). Delete goes to the Recycle
+  with a short crossfade if you like), or save each with one choice (all for Discord, say). *Copy for Discord* makes a copy
+  small enough for Discord, in H.264 so it plays on phones too, ready to paste in a chat, and *Make playable on iPhones and Macs* fixes an HEVC
+  clip from before 1.4 in a moment, without encoding it again. Delete goes to the Recycle
   Bin, with Undo. The left column has each game's clips and collections of your own: drag clips onto one (a clip can
   be in several). The Capture page's Latest has the same right-click menu: open, show in the folder, rename, copy,
   delete.
@@ -177,10 +179,17 @@ The game in these pictures, Starfall Circuit, was made up for them.
   also keep every track, one of them, or no sound. Each track can be cleaned up (the voice filters above), moved in
   time, and turned up, down or silent in parts of the clip; music can go under it. Parts can be taken out of the
   middle, and saved as one. The picture can be zoomed in on one part (from a moment, moving there slowly or at once),
-  coloured (brighter, contrast, colour, or a LUT file) and sharpened, with text on it in EG Tessel, parts hidden behind
-  a black, blurred or pixelated box, and a picture on top (a logo); captions come from what's said (whisper.cpp on this PC, a 148 MB
-  speech model downloaded the first time), as a track or drawn on the picture. Fades at the ends, as loud as videos
-  online (−14 LUFS), smooth slow motion, a frame saved as a picture. It saves a part:
+  coloured (brighter, contrast, colour, or a LUT file) and sharpened, parts hidden behind a black, blurred or pixelated
+  box, and a picture on top (a logo); captions come from what's said (whisper.cpp on this PC, a 148 MB speech model
+  downloaded the first time), as a track or drawn on the picture, a line at a time or word by word. Fades at the ends,
+  as loud as videos online (−14 LUFS), smooth slow motion, a frame saved as a picture.
+- **Short videos** (TikTok, Shorts, Reels): upright 9:16, square or 4:5, filled by cropping (a free crop with handles),
+  blurred sides, bars, or the game with the camera above it. Words on the video in any font (Windows' own, or a font
+  file Hindsight keeps a copy of), bold or not, with colour emoji, looks, moves and times; pictures, stickers and GIFs
+  on top; each piece at its own speed, backwards, a frozen frame or an instant replay; sound effects on a lane of
+  their own; cut looks (a flash, black, a punch in); pauses cut out where nobody talks; music that goes down when
+  someone does; a bar that fills as it plays; a guide to the parts apps cover; looks of your own saved by name, with
+  undo. One save can make other shapes as well (the upright one beside the wide one). It saves a part:
   - *Same quality*: no new encoding, instant (the cuts fall on key pictures).
   - *High quality*: cut to the exact frame, encoded again.
   - *For sharing*: Discord (under 20 MB), Discord with Nitro Basic (50 MB) or Nitro (500 MB), WhatsApp (720p, under
@@ -336,5 +345,6 @@ the log if you're happy to share it: it holds file paths, which can include your
 
 GNU GPL 3 (LICENSE). FFmpeg and libmpv are GPL builds; EG Tessel is under the SIL Open Font License 1.1; whisper.cpp
 and ONNX Runtime are under the MIT licence; Rust's standard library and the crates in `egcore.dll` (windows, windows-sys,
-libm) are under the MIT licence (and Apache 2.0); the person model (Robust Video Matting) is under the GNU GPL 3; the noise
+libm, rustfft and the rest) are under the MIT licence (and Apache 2.0), nnnoiseless (RNNoise) under the BSD 3-clause
+licence; the person model (Robust Video Matting) is under the GNU GPL 3; the noise
 model's author says it isn't subject to copyright. `build.ps1` puts each licence in `licenses`.

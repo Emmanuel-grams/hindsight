@@ -23,7 +23,7 @@ from . import edits, i18n
 from . import eg_theme as theme
 from . import exporter, hotkeys, look
 from . import library as lib
-from . import padlog, phone
+from . import padlog, phone, piece_copies
 from . import sequence as sq
 from . import timeline as tl
 from .editor_extras import INSPECTOR_W, LABEL_W, EditorExtras
@@ -494,8 +494,9 @@ class TrackRow(QWidget):
         bottom.addWidget(self.pct)
         bottom.addWidget(self.meter)
         hl.addLayout(bottom)
-        self.lane = tl.AudioLane(tv, music=role == "music")
-        self.lane.setToolTip("" if role != "music" else tr("The music: drag it to start it later or earlier"))
+        self.lane = tl.SoundsLane(tv) if role == "sounds" else tl.AudioLane(tv, music=role == "music")
+        self.lane.setToolTip(tr("The music: drag it to start it later or earlier") if role == "music" else
+                             tr("Sound effects: drag one to move it, right-click one for more") if role == "sounds" else "")
         lay.addWidget(head)
         lay.addWidget(self.lane, 1)
         self.volume.valueChanged.connect(self._vol)
@@ -542,6 +543,8 @@ class TrackRow(QWidget):
         theme.set_button_icon(self.more, "more", "accent" if what else "auto")
         if self.role == "music":
             self.more.setToolTip(tr("The music: where it starts, its fade, another song"))
+        elif self.role == "sounds":
+            self.more.setToolTip(tr("Sound effects: add one at the playhead, or take them all away"))
         else:
             self.more.setToolTip(tr("Change {title}: the piece at the playhead silenced or turned down, cleaned up, moved in time", title=self.title) + (tr("\nNow: {what}", what=what) if what else ""))
         if emit:
@@ -608,6 +611,7 @@ class TrackMixer(QWidget):
     changed = Signal()
     menuWanted = Signal(object)
     musicWanted = Signal()
+    soundWanted = Signal()
 
     def __init__(self, settings, tv):
         super().__init__()
@@ -622,6 +626,8 @@ class TrackMixer(QWidget):
         self.music_row: TrackRow | None = None
         self.music_levels: list = []
         self.music_at = 0.0                     # where the player plays the music from (its time)
+        self.sounds: list[edits.Sound] = []     # sound effects, in the saved part's time
+        self.sounds_row: TrackRow | None = None
         self.src_of = lambda t: t               # the player's time -> the recording's (the levels are in that)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -640,6 +646,9 @@ class TrackMixer(QWidget):
         self.music_btn = button(tr("Add music"), "ghost", "music")
         self.music_btn.setToolTip(tr("Music under the clip, at a volume you choose; it fades out at the end"))
         self.music_btn.clicked.connect(self.musicWanted)
+        self.sound_btn = button(tr("Add a sound"), "ghost", "wave")
+        self.sound_btn.setToolTip(tr("A sound effect of your own, heard at the playhead (a whoosh, a hit, a laugh…)"))
+        self.sound_btn.clicked.connect(self.soundWanted)
         self.reset_btn = button(tr("Reset sound"), "ghost", "refresh")
         self.reset_btn.setToolTip(tr("Every track back as it was recorded"))
         self.reset_btn.clicked.connect(self.reset)
@@ -663,6 +672,7 @@ class TrackMixer(QWidget):
 
     def load(self, item, titles: list | None = None):
         self.set_music(None, emit=False)
+        self.set_sounds([], emit=False)
         while self.body_lay.count():
             w = self.body_lay.takeAt(0).widget()
             if w is not None:
@@ -741,11 +751,42 @@ class TrackMixer(QWidget):
         if emit:
             self._changed()
 
-    def set_music_options(self, start: float | None = None, fade: bool | None = None):
+    # sound effects
+    def set_sounds(self, sounds: list, emit: bool = True):
+        """The sound effects (their row under the tracks while there are any)."""
+        self.sounds = list(sounds)
+        if not self.sounds and self.sounds_row is not None:
+            self.body_lay.removeWidget(self.sounds_row)
+            self.sounds_row.hide()
+            self.sounds_row.deleteLater()
+            self.sounds_row = None
+        elif self.sounds and self.sounds_row is None:
+            self.sounds_row = self._row(-2, "Sound effects", "sounds", theme.icon("wave", "dim"), True, 100)
+            self.body_lay.addWidget(self.sounds_row)
+        if self.sounds_row is not None:
+            self.sounds_row.lane.set_sounds(self.sounds)
+        self._number()
+        if emit:
+            self._changed()
+
+    def sounds_gain(self) -> float:
+        r = self.sounds_row
+        picked = self.picked()
+        if r is None or not r.on or (picked is not None and r not in picked):
+            return 0.0
+        return r.gain
+
+    def edit_sounds(self) -> list:
+        """The sound effects as they're saved: at the row's volume (none while it's muted)."""
+        g = self.sounds_gain()
+        return [_replace(x, gain=x.gain * g) for x in self.sounds] if g > 0 else []
+
+    def set_music_options(self, start: float | None = None, fade: bool | None = None, duck: bool | None = None):
         if self.music is None:
             return
         self.music = _replace(self.music, start=self.music.start if start is None else max(0.0, start),
-                              fade=self.music.fade if fade is None else fade)
+                              fade=self.music.fade if fade is None else fade,
+                              duck=self.music.duck if duck is None else duck)
         self._music_shift()
         self._changed()
 
@@ -772,7 +813,8 @@ class TrackMixer(QWidget):
 
     # what's heard
     def _all_rows(self) -> list[TrackRow]:
-        return self.rows + ([self.music_row] if self.music_row is not None else [])
+        return self.rows + ([self.music_row] if self.music_row is not None else []) + \
+            ([self.sounds_row] if self.sounds_row is not None else [])
 
     def _role(self, role: str) -> TrackRow | None:
         return next((r for r in self.rows if r.role == role), None)
@@ -791,7 +833,7 @@ class TrackMixer(QWidget):
         return all(r.is_default() for r in self.rows)
 
     def is_default(self) -> bool:
-        return self.tracks_default() and self.music is None
+        return self.tracks_default() and self.music is None and not self.sounds
 
     def picked(self) -> list[TrackRow] | None:
         """The tracks picked with their headphones (only those are heard then: Selected), or None (All tracks)."""
@@ -856,25 +898,41 @@ class TrackMixer(QWidget):
             return f"t:{heard[0][0]}"
         return "mix:" + ",".join(f"{i}@{g:.3f}" for i, g in heard)
 
-    def playback(self, music_aid: int | None = None, end: float = 0.0, map_parts=None) -> tuple[int | None, str]:
+    def playback(self, music_aid: int | None = None, end: float = 0.0, map_parts=None, sound_aids: dict | None = None,
+                 at_of=None) -> tuple[int | None, str]:
         """For the player: (mpv's audio id, or None for no sound; or a graph mixing the tracks heard, each with its
-        changes, and the music). The player plays the timeline: map_parts puts a track's parts (in the recording's
-        time) where the timeline shows them; end is where the part saved ends there."""
+        changes, the music and the sound effects). The player plays the timeline: map_parts puts a track's parts (in
+        the recording's time) where the timeline shows them; end is where the part saved ends there; sound_aids: each
+        sound effect's file's audio id; at_of: a moment of the saved part, in the timeline's time."""
         key = self.sound_key()
         srcs = [] if key == "none" else [(int(key[2:]), 1.0)] if key.startswith("t:") else self.heard()
         fx = self.export_fx(True)
         mg = self.music_gain() if music_aid is not None and self.music is not None else 0.0
-        if not srcs and mg <= 0:
+        sg = self.sounds_gain() if sound_aids else 0.0
+        effects = []                            # (audio id, where it starts in the player's time, volume)
+        for x in self.sounds if sg > 0 else []:
+            aid = sound_aids.get(x.path)
+            at = at_of(x.at) if at_of is not None else x.at
+            if aid is not None and at is not None:
+                effects.append((aid, at, x.gain * sg))
+        if not srcs and mg <= 0 and not effects:
             return None, ""
-        if len(srcs) == 1 and mg <= 0 and abs(srcs[0][1] - 1.0) < 1e-6 and srcs[0][0] not in fx:
+        if len(srcs) == 1 and mg <= 0 and not effects and abs(srcs[0][1] - 1.0) < 1e-6 and srcs[0][0] not in fx:
             return srcs[0][0] + 1, ""
         chains = []
+        mic = self._role("mic")                 # music made quieter while the microphone (heard) has someone talking
+        duck = mg > 0 and getattr(self.music, "duck", False) and mic is not None and \
+            any(i == mic.index and g > 0 for i, g in srcs)
         for n, (i, g) in enumerate(srcs):
             tf = fx.get(i)
             if tf is not None and map_parts is not None and tf.parts:
                 tf = _replace(tf, parts=map_parts(tf.parts))
             f = edits.track_chain(tf, 0.0, preview=True)
-            chains.append(f"[aid{i + 1}]{f + ',' if f else ''}volume={g:.4f}[m{n}]")
+            if duck and i == mic.index:
+                chains.append(f"[aid{i + 1}]{f + ',' if f else ''}volume={g:.4f},asplit=2[m{n}][scr];"
+                              f"[scr]{edits.STEREO}[sc]")
+            else:
+                chains.append(f"[aid{i + 1}]{f + ',' if f else ''}volume={g:.4f}[m{n}]")
         if mg > 0:
             m = self.music
             d = self.music_at
@@ -885,11 +943,31 @@ class TrackMixer(QWidget):
                 f.append(f"atrim=end={end:.3f}")
                 if m.fade and end - d > 3:
                     f.append(f"afade=t=out:st={end - 2:.3f}:d=2")
-            chains.append(f"[aid{music_aid}]{','.join(f)}[m{len(chains)}]")
-        if len(chains) == 1:
-            return None, chains[0].rsplit("[", 1)[0] + "[ao]"
-        ins = "".join(f"[m{n}]" for n in range(len(chains)))
-        return None, ";".join(chains) + f";{ins}amix=inputs={len(chains)}:normalize=0:dropout_transition=0[ao]"
+            if duck:
+                chains.append(f"[aid{music_aid}]{','.join(f)}[mus];[mus][sc]{edits.DUCK}[m{len(chains)}]")
+            else:
+                chains.append(f"[aid{music_aid}]{','.join(f)}[m{len(chains)}]")
+        mixed = [f"[m{n}]" for n in range(len(chains))]     # each chain so far ends in [m<its place>]
+        if effects:                             # each file's sound split for each time it's used
+            uses: dict[int, list[int]] = {}
+            for n, (aid, _at, _g) in enumerate(effects):
+                uses.setdefault(aid, []).append(n)
+            pads: dict[int, str] = {}
+            for aid, ns in uses.items():
+                if len(ns) == 1:
+                    pads[ns[0]] = f"[aid{aid}]"
+                else:
+                    outs = [f"[fs{aid}_{k}]" for k in range(len(ns))]
+                    chains.append(f"[aid{aid}]asplit={len(ns)}{''.join(outs)}")
+                    for k, n in enumerate(ns):
+                        pads[n] = outs[k]
+            for n, (aid, at, g) in enumerate(effects):
+                d = f",adelay=delays={int(round(at * 1000))}:all=1" if at > 0 else ""
+                chains.append(f"{pads[n]}aresample=48000,aformat=channel_layouts=stereo,volume={g:.4f}{d}[fx{n}]")
+                mixed.append(f"[fx{n}]")
+        if len(mixed) == 1:
+            return None, ";".join(chains[:-1] + [chains[-1].rsplit("[", 1)[0] + "[ao]"])
+        return None, ";".join(chains) + f";{''.join(mixed)}amix=inputs={len(mixed)}:normalize=0:dropout_transition=0[ao]"
 
     def describe(self) -> str:
         heard = self.heard()
@@ -1025,6 +1103,7 @@ class Editor(QWidget, EditorExtras):
         self._last_saved = ""
         self.tracks: list[str] = []         # the clip's sound tracks, as the editor names them
         self._music_aid: int | None = None  # the music's sound in the player
+        self._sound_aids: dict = {}         # each sound effect's file's sound in the player
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -1078,9 +1157,13 @@ class Editor(QWidget, EditorExtras):
         self.tv.message.connect(lambda text, role: self.notify(text, role))
         self.tv.contextWanted.connect(self._piece_menu)
         self.tv.musicMoved.connect(lambda s: self.mixer.set_music_options(start=s))
-        self.tv.extra_get = lambda: self.mixer.fx_state()
-        self.tv.extra_set = lambda v: self.mixer.set_fx_state(v)
+        self.tv.soundMoved.connect(self._sound_moved)
+        self.tv.soundMenu.connect(self._sound_menu)
+        self.tv.extra_get = lambda: (self.mixer.fx_state(), self._look_values(), tuple(self.mixer.sounds))
+        self.tv.extra_set = self._extra_set
         self._played: list | None = None           # what the player was given: the timeline's pieces
+        self.copies = piece_copies.PieceCopies(self.s)       # pieces played another way, made so for the player
+        self.copies.ready.connect(self._copy_made)
         self._skip_to: float | None = None
         self._shuttle = 0                           # J/K/L: 0 stopped, 1 2 4 8 forward, -1 -2 -4 -8 back
         self._back = QTimer(self, interval=50, timeout=self._shuttle_back)
@@ -1180,6 +1263,7 @@ class Editor(QWidget, EditorExtras):
         self.mixer.changed.connect(lambda: self._sound_apply.start())
         self.mixer.menuWanted.connect(self._row_menu)
         self.mixer.musicWanted.connect(self._add_music)
+        self.mixer.soundWanted.connect(self._add_sound)
         self.mixer.src_of = lambda t: self.seq.src_at(t)[1]
         bar = QWidget()
         bar.setObjectName("timelineBar")
@@ -1208,7 +1292,8 @@ class Editor(QWidget, EditorExtras):
         self.fit_btn.clicked.connect(self.tv.fit)
         self.zoom_in_btn = tl.tool_button("zoom_in", "")
         self.zoom_in_btn.clicked.connect(lambda: self.tv.zoom_by(1.5))
-        # (in the smallest window, in the longest language, all of it fits with the words folded away: 492 px of 497)
+        # (in the smallest window all of it fits with the words folded away and − and + hidden: the timeline still
+        # zooms with Ctrl+wheel, its zoom bar and Fit)
         for w in (self.snap_btn, self.marker_btn):
             bl.addWidget(w)
         bl.addSpacing(6)
@@ -1223,8 +1308,12 @@ class Editor(QWidget, EditorExtras):
         bl.addSpacing(8)
         bl.addWidget(self.mixer.hear)
         bl.addWidget(self.mixer.music_btn)
+        bl.addWidget(self.mixer.sound_btn)
         bl.addWidget(self.mixer.reset_btn)
-        self._bar_fit = WordsWhenRoom(bar, (self.mixer.hear, self.mixer.music_btn, self.mixer.reset_btn))
+        # − and + hidden only once the words are folded away (Qt runs the filter set last first)
+        self._bar_drop = DropWhenNarrow(bar, [(self.zoom_out_btn, self.zoom_in_btn)])
+        self._bar_fit = WordsWhenRoom(bar, (self.mixer.hear, self.mixer.music_btn, self.mixer.sound_btn,
+                                            self.mixer.reset_btn))
         self.timeline =tl.TimelinePanel(self.tv, settings, self.mixer, bar)
         self.timeline.setMinimumHeight(tl.RULER_H + tl.VIDEO_H + tl.ZOOM_H + 38 + 20)
         self.split.addWidget(self.timeline)
@@ -1358,12 +1447,20 @@ class Editor(QWidget, EditorExtras):
         self.picture_note = theme.label("", "Caption", "dim")
         self.picture_note.setWordWrap(True)
         il.addWidget(self.picture_note)
-        self.shape = Segmented([tr("As it is"), tr("Upright 9:16")], icons=["fit", "vertical"])
+        self._build_looks(il)
+        self.shape = Combo()
         self.shape.setAccessibleName(tr("Shape"))
-        self.shape.changed.connect(lambda i: self._choice("export_shape", ("keep", "vertical")[i]))
-        self.fill = Segmented([tr("Crop"), tr("Blurred sides")])
-        self.fill.setAccessibleName(tr("Fill the upright picture"))
-        self.fill.changed.connect(lambda i: self._choice("export_fill", ("crop", "blur")[i]))
+        self.shape.setToolTip(tr("Upright for TikTok, Shorts and Reels; square or 4:5 for Instagram's feed"))
+        for k, text in edits.SHAPES:
+            self.shape.addItem(text, k)
+        self.shape.activated.connect(lambda _: self._choice("export_shape", self.shape.currentData() or "keep"))
+        self.fill = Combo()
+        self.fill.setAccessibleName(tr("Fill the shape"))
+        self.fill.setToolTip(tr("How the picture fills the shape: cropped to it, with blurred or black sides, or two "
+                                "parts of it one above the other (a game and a camera)"))
+        for k, text in edits.FILLS:
+            self.fill.addItem(text, k)
+        self.fill.activated.connect(lambda _: self._choice("export_fill", self.fill.currentData() or "crop"))
         self.crop_pos = QSlider(Qt.Orientation.Horizontal)
         self.crop_pos.setRange(0, 100)
         self.crop_pos.setValue(50)
@@ -1396,6 +1493,29 @@ class Editor(QWidget, EditorExtras):
             il.addWidget(box)
             self.picture_rows.append(box)
         self.fill_row, self.part_row = self.picture_rows[1], self.picture_rows[2]
+        self._shape_over = None                 # a shape saved too, while its save is put together
+        self.also_boxes: dict[str, WrapCheck] = {}
+        self.also_row = QWidget()
+        arow = QHBoxLayout(self.also_row)
+        arow.setContentsMargins(0, 0, 0, 0)
+        arow.setSpacing(8)
+        alab = theme.label(tr("Also save"), "Body", "dim")
+        alab.setFixedWidth(LABEL_W)
+        alab.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        arow.addWidget(alab, 0, Qt.AlignmentFlag.AlignTop)
+        acol = QVBoxLayout()
+        acol.setSpacing(4)
+        for k, text in edits.SHAPES:
+            cb = WrapCheck(text)
+            cb.setToolTip(tr("Saved too, in this shape, as a file of its own beside the one you save"))
+            cb.toggled.connect(lambda _on: (self._resets_ui(), self._update_hint()))
+            self.also_boxes[k] = cb
+            acol.addWidget(cb)
+        arow.addLayout(acol, 1)
+        self._resettable(self.also_row, tr("Also save"), lambda: not any(c.isChecked() for c in self.also_boxes.values()),
+                         lambda: [c.setChecked(False) for c in self.also_boxes.values()])
+        il.addWidget(self.also_row)
+        self._build_split(il, il.indexOf(self.part_row))
         # the upright crop can follow the action instead of staying put
         self.follow_box = WrapCheck(tr("Follow the action"))
         self.follow_box.setToolTip(tr("The upright crop moves across to where things happen, gliding, not jumping"))
@@ -1652,8 +1772,11 @@ class Editor(QWidget, EditorExtras):
             from .editor_overlay import PictureOverlay
             self.pic_overlay = PictureOverlay(self.view)
             self.pic_overlay.boxes = self.hide_boxes
-            self.pic_overlay.changed.connect(self._edit_changed)
-            self.pic_overlay.chosen.connect(self._hide_chosen)
+            self.pic_overlay.changed.connect(self._overlay_changed)
+            self.pic_overlay.chosen.connect(self._overlay_chosen)
+            self._overlay_mode = next((k for k, f in (("crop", self.crop_fold), ("hide", self.hide_fold),
+                                                      ("text", self.text_fold), ("pics", self.pics_fold))
+                                       if f.is_open), "")
             self.pic_overlay.show()
 
     def load(self, path: str):
@@ -1663,6 +1786,7 @@ class Editor(QWidget, EditorExtras):
             return
         self._flush_timeline()
         path = item.path
+        self.copies.only(path)
         self.item = item
         self._ensure_view()
         self.title.setText(item.title)
@@ -1756,8 +1880,9 @@ class Editor(QWidget, EditorExtras):
     def _sound_changed(self):
         """A track turned up, down, on, off or heard alone: played so, and (unless another choice was made) saved so."""
         if self.view is not None and self.item is not None:
-            aid, graph = self.mixer.playback(self._music_aid, self.seq.out_t, self.seq.map_parts) \
-                if self.tracks else (1, "")
+            aid, graph = self.mixer.playback(self._music_aid, self.seq.out_t, self.seq.map_parts, self._sound_aids,
+                                             (lambda t: self.seq.from_out(t)) if self.seq.pieces else None) \
+                if self.tracks or self.mixer.sounds else (1, "")
             self.view.set_sound(aid, graph)
             if self.view.paused:
                 self.mixer.show_at(self.view.time, False)
@@ -1861,6 +1986,7 @@ class Editor(QWidget, EditorExtras):
 
     def unload(self):
         self._flush_timeline()
+        self.copies.only(None)
         if self.view:
             self.view.unload()
         self.item = None
@@ -1885,14 +2011,38 @@ class Editor(QWidget, EditorExtras):
             self._played = None
             self.view.load(it.path, at, paused=paused)
         else:
-            self._played = self.seq.played()
+            self._played = self._segments()
             self.view.load(it.path, at, paused=paused, pieces=self._played)
+
+    def _segments(self) -> list:
+        """What the player plays for the timeline: each piece as (file, start, length) in order; a piece played
+        another way (slowed, backwards, a still) from its copy made so, or, until that's ready, as recorded, as long."""
+        it = self.item
+        out = []
+        info = {"tracks": list(self.tracks), "width": it.width, "height": it.height, "fps": it.fps or self.tv.fps,
+                "hdr": bool(it.hdr), "duration": self.seq.duration}
+        for p in self.seq.played():
+            if p.plain:
+                out.append((it.path, p[0], p[1] - p[0]))
+                continue
+            n = p.out_len
+            got = self.copies.get(it.path, p, info)
+            if got:
+                out.append((got, 0.0, n))
+            else:
+                out.append((it.path, max(0.0, min(p[0], self.seq.duration - n)), n))
+        return out
+
+    def _copy_made(self, src: str):
+        """A piece's copy is ready: played from it."""
+        if self.item is not None and self.item.path == src:
+            self._sync_player()
 
     def _sync_player(self):
         """After a change: the player given the new pieces, if what it plays changed."""
         if self.item is None or self.view is None:
             return
-        want = None if not self.seq.pieces or self.seq.is_plain() else self.seq.played()
+        want = None if not self.seq.pieces or self.seq.is_plain() else self._segments()
         if want != self._played:
             at = max(0.0, min(self.tv.pos, self.seq.length - 0.5 / max(1.0, self.tv.fps)))
             self._reload_player(at, paused=self.view.paused)
@@ -1919,6 +2069,7 @@ class Editor(QWidget, EditorExtras):
         self._sound_apply.start()
         self._caps_preview()
         self._preview_text(self.tv.pos)
+        self.smooth_row.setVisible(self.preset not in ("copy", "audio") and self._slowed())
         self._update_hint()
         self._history_ui()
 
@@ -2136,10 +2287,55 @@ class Editor(QWidget, EditorExtras):
         self.custom_mb.blockSignals(False)
         self.gif_width.setCurrentIndex(max(0, self.gif_width.findData(int(s["gif_width"]))))
         self.gif_fps.setCurrentIndex(max(0, self.gif_fps.findData(int(s["gif_fps"]))))
-        self.shape.set_current(1 if s["export_shape"] == "vertical" else 0, animate=False)
-        self.fill.set_current(1 if s["export_fill"] == "blur" else 0, animate=False)
+        self.shape.setCurrentIndex(max(0, self.shape.findData(s["export_shape"])))
+        self.fill.setCurrentIndex(max(0, self.fill.findData(s["export_fill"])))
+        sp = s["export_split"]
+        self.split_share.blockSignals(True)
+        self.split_share.setValue(round(float(sp[2]) * 100) if isinstance(sp, list) and len(sp) == 3 else 40)
+        self.split_share.blockSignals(False)
         self.speed.setCurrentIndex(max(0, self.speed.findData(float(s["export_speed"] or 1.0))))
         self.audio_fmt.setCurrentIndex(max(0, self.audio_fmt.findData(s["export_audio_format"])))
+
+    def _frame_aspect(self) -> float:
+        """The saved video's shape (width over height) when it's framed to one, 0 when it keeps the picture's."""
+        if self.preset in ("copy", "audio"):
+            return 0.0
+        tgt = exporter.TARGET.get(self.target.currentData() or "", exporter.TARGETS[0])
+        if self.preset == "share" and tgt.vertical:
+            return edits.ASPECT["vertical"]
+        return edits.ASPECT.get(self._shape_now(), 0.0)
+
+    def _shape_now(self) -> str:
+        return getattr(self, "_shape_over", None) or self.shape.currentData() or "keep"
+
+    def _also_shapes(self) -> list[str]:
+        """The other shapes ticked to be saved too (none where the shape can't be chosen)."""
+        tgt = exporter.TARGET.get(self.target.currentData() or "", exporter.TARGETS[0])
+        if self.preset in ("copy", "audio") or (self.preset == "share" and tgt.vertical):
+            return []
+        now = self.shape.currentData() or "keep"
+        return [k for k, c in self.also_boxes.items() if c.isChecked() and k != now]
+
+    def _also_jobs(self, folder: Path | None = None, stem: str = "") -> list:
+        """The saves of the other shapes ticked: beside the clip, named for their shape (folder None), or beside the
+        file chosen, named after it."""
+        jobs, taken = [], []
+        for k in self._also_shapes():
+            self._shape_over = k
+            try:
+                j = self._job()
+            finally:
+                self._shape_over = None
+            if isinstance(exporter.plan(j), str):
+                continue
+            ext = ".gif" if j.preset == "gif" else ".mp4"
+            if folder is None:
+                dest = exporter.out_path(j)
+            else:
+                dest = exporter._free(folder / f"{stem}{ext}", edits.SHAPE_TAG.get(k, "wide"), ext, taken)
+            taken.append(dest)
+            jobs.append(_replace(j, dest=str(dest)))
+        return jobs
 
     def _choice(self, key: str, value):
         """A choice in how it's saved: kept for next time, and shown."""
@@ -2171,8 +2367,8 @@ class Editor(QWidget, EditorExtras):
             it.path if it else "", a, b, self.preset, int(self.custom_mb.value()), self._sound_value(),
             list(self.tracks) if it else [], it.width if it else 0, it.height if it else 0,
             (it.fps if it and it.fps else (self.view.fps if self.view else 60.0)),
-            target=self.target.currentData() or "discord", shape=("keep", "vertical")[self.shape.current],
-            fill=("crop", "blur")[self.fill.current], crop_pos=self.crop_pos.value() / 100,
+            target=self.target.currentData() or "discord", shape=self._shape_now(),
+            fill=self.fill.currentData() or "crop", crop_pos=self.crop_pos.value() / 100,
             speed=float(self.speed.currentData() or 1.0), gif_width=int(self.gif_width.currentData() or 480),
             gif_fps=int(self.gif_fps.currentData() or 15), hdr=bool(it.hdr) if it else False,
             audio_format=self.audio_fmt.currentData() or "mp3", edit=self._edit())
@@ -2187,15 +2383,29 @@ class Editor(QWidget, EditorExtras):
         self.gif_row.setVisible(gif)
         self.audio_fmt_row.setVisible(audio)
         forced = share and tgt.vertical
-        upright = not copy and not audio and (forced or self.shape.current == 1)
+        upright = not copy and not audio and (forced or (self.shape.currentData() or "keep") != "keep")
+        fill = self.fill.currentData() or "crop"
         self.shape.setEnabled(not copy and not audio and not forced)
+        self.also_row.setVisible(not copy and not audio and not forced)
+        for k, c in self.also_boxes.items():
+            c.setVisible(k != (self.shape.currentData() or "keep"))
         self.speed.setEnabled(not copy)
         self.fill.setEnabled(not copy and not audio)
         self.crop_pos.setEnabled(not copy and not audio)
         self.fill_row.setVisible(upright)
-        self.part_row.setVisible(upright and self.fill.current == 0)
-        self.follow_row.setVisible(upright and self.fill.current == 0)
-        self.crop_pos.setEnabled(not copy and not audio and not self.follow_box.isChecked())
+        split = upright and fill == "split" and self._frame_aspect() < 1
+        self.part_row.setVisible(upright and (fill == "crop" or (fill == "split" and not split)))
+        self.follow_row.setVisible(upright and fill == "crop")
+        self.follow_box.setEnabled(not self.crop_box)
+        self.follow_box.setToolTip(tr("The upright crop moves across to where things happen, gliding, not jumping")
+                                   if not self.crop_box else tr("Follow the action works on the whole picture: take "
+                                                                "the crop away to use it"))
+        for w in self.split_rows:
+            w.setVisible(split)
+        if not split and self._overlay_mode == "split":
+            self._overlay_mode = ""
+            self._mode_ui()
+        self.crop_pos.setEnabled(not copy and not audio and not (self.follow_box.isChecked() and not self.crop_box))
         for box, w in zip(self.picture_rows, (self.shape, self.fill, self.crop_pos, self.speed)):
             for lab in box.findChildren(QLabel):
                 lab.setEnabled(w.isEnabled())
@@ -2204,6 +2414,9 @@ class Editor(QWidget, EditorExtras):
                 else (tr("{name} take upright videos.", name=tgt.name) if " and " in tgt.name
                       else tr("{name} takes upright videos.", name=tgt.name)) if forced
                 else "")
+        if upright and fill == "split" and not split:
+            note = (note + " " if note else "") + tr("Two parts one above the other need a shape taller than it's "
+                                                     "wide: it's cropped instead.")
         self.picture_note.setText(note)
         self.picture_note.setVisible(bool(note))
         self.sound.setEnabled(not gif and self.item is not None and self.item.kind != "screenshot")
@@ -2214,9 +2427,11 @@ class Editor(QWidget, EditorExtras):
         self._crop_preview()
 
     def _crop_preview(self, moving: bool = False):
-        """The player shows the part of the picture the save keeps: the zoom, then an upright crop inside it (where
-        they are now, when they move). While boxes are placed, all of it. `moving`: only the playhead moved, so the
-        choices are those worked out last time."""
+        """The player shows the part of the picture the save keeps: the free crop, the zoom inside it, then an upright
+        crop inside that (where they are now, when they move). Framed with blurred or black sides or two parts, the
+        player's filters make the frame (_preview_picture) and nothing more is cropped here. While the parts hidden
+        or the crop are placed, all of the picture; while the two parts are, all of the part the crop keeps.
+        `moving`: only the playhead moved, so the choices are those worked out last time."""
         if self.view is None:
             return
         it = self.item
@@ -2225,37 +2440,56 @@ class Editor(QWidget, EditorExtras):
             self.view.set_crop("")
             return
         W, H = it.width, it.height
-        if ov is not None and ov.editing:
+        cr = edits.crop_px(self.crop_box, W, H) if self.crop_box else None
+        mode = ov.mode if ov is not None else ""
+        if mode in ("hide", "crop"):
             self.view.set_crop("")
             ov.aspect = W / max(1, H)
+            ov.update()
+            return
+        if mode == "split":
+            self.view.set_crop(f"{cr[2]}x{cr[3]}+{cr[0]}+{cr[1]}" if cr else "")
+            ov.aspect = (cr[2] / max(1, cr[3])) if cr else W / max(1, H)
             ov.update()
             return
         basis = getattr(self, "_crop_basis", None)
         if not moving or basis is None:
             job = self._job()
             basis = self._crop_basis = (job.preset not in ("copy", "audio"), job.edit, job.kept_seconds,
-                                        job.vertical and job.fill == "crop", bool(job.edit.follow))
-        picture, edit, kept, upright, following = basis
-        rec_t = float(self.view.time or 0.0)
+                                        job.vertical and job.fill not in ("blur", "bars") and not job.split,
+                                        bool(job.edit.follow) and not cr, job.aspect,
+                                        job.vertical and (job.fill in ("blur", "bars") or job.split))
+        picture, edit, kept, upright, following, aspect, framed = basis
+        if picture and framed:                          # the player's filters make the whole frame
+            self.view.set_crop("")
+            if ov is not None:
+                ov.aspect = aspect
+                ov.update()
+            return
         x0, y0, w0, h0 = 0.0, 0.0, float(W), float(H)
+        if picture and cr:
+            x0, y0, w0, h0 = (float(v) for v in cr)
         if picture:
             zoom = edit.zoom
             if zoom and edit.zoom_move:
-                out_t = self.seq.to_out(rec_t) if self.seq.pieces else rec_t
+                out_t = self.seq.to_out(float(self.view.time or 0.0)) if self.seq.pieces else float(self.view.time or 0.0)
                 zoom = edits.zoom_now(edit, float(out_t or 0.0), kept)
-            zr = edits.zoom_rect(zoom, W, H)
+            zr = edits.zoom_rect(zoom, int(w0), int(h0))
             if zr:
-                x0, y0, w0, h0 = (float(v) for v in zr)
-        if upright:
-            cw = min(W, int(H * 9 / 16) // 2 * 2)
-            ch = min(H, int(W * 16 / 9) // 2 * 2)
+                x0, y0, w0, h0 = x0 + zr[0], y0 + zr[1], float(zr[2]), float(zr[3])
+        if upright and picture:
+            a = aspect or 9 / 16
+            cw = min(w0, int(h0 * a) // 2 * 2)
+            ch = min(h0, int(w0 / a) // 2 * 2)
             # following: where the crop is at this moment of the recording (its path is in the recording's time)
-            where = follow_where(self.follow_rec, rec_t) if following and self.follow_rec else \
+            where = follow_where(self.follow_rec, float(self.view.time or 0.0)) if following and self.follow_rec else \
                 self.crop_pos.value() / 100
-            x = int((W - cw) * where)
-            y = (H - ch) // 2
-            k = w0 / W
-            x0, y0, w0, h0 = x0 + x * k, y0 + y * k, cw * k, ch * k
+            if following and self.follow_rec:           # the path is across the whole picture: as the save has it
+                x = (W - cw * W / w0) * where * w0 / W if w0 else 0.0
+            else:
+                x = (w0 - cw) * where
+            y = (h0 - ch) * (self.crop_pos.value() / 100)
+            x0, y0, w0, h0 = x0 + x, y0 + y, cw, ch
         if (int(x0), int(y0), int(w0), int(h0)) == (0, 0, W, H):
             self.view.set_crop("")
         else:
@@ -2432,7 +2666,7 @@ class Editor(QWidget, EditorExtras):
             final = exporter._free(src, "edit", ext)        # another file has the name it would take
         made = src.with_name(f"~{src.stem} (saving){ext}")  # "~": not taken for a clip while it's made
         self._replacing = (str(src), str(final), job)
-        self._start(_replace(job, dest=str(made)))
+        self._start_all(_replace(job, dest=str(made)), self._also_jobs())
 
     def save_as(self):
         """Save as a new file, named and put where you choose; the clip stays as it is."""
@@ -2463,7 +2697,15 @@ class Editor(QWidget, EditorExtras):
         if os.path.normcase(path) == os.path.normcase(os.path.normpath(job.source)):
             self.save()                         # the clip itself chosen: saved over it, the safe way
             return
-        self._start(_replace(job, dest=path))
+        self._start_all(_replace(job, dest=path), self._also_jobs(Path(path).parent, Path(path).stem))
+
+    def _start_all(self, job: exporter.Job, also: list):
+        """The save, the other shapes ticked first (each a file of its own); one going wrong stops the rest."""
+        self._also_todo = list(also)
+        self._also_main = job
+        self._also_made: list[str] = []
+        self._also_count = len(also) + 1
+        self._start(self._also_todo.pop(0) if self._also_todo else job)
 
     def _start(self, job: exporter.Job):
         self._saving = job
@@ -2482,8 +2724,47 @@ class Editor(QWidget, EditorExtras):
         self.exporter.start(job)
 
     def _progress(self, f: float):
+        n = getattr(self, "_also_count", 1)
+        if n > 1:
+            k = len(self._also_made) + 1
+            self.bar.setValue(int((k - 1 + f) / n * 1000))
+            self.status_text.setText(tr("Saving {n} of {count}… {number} %", n=k, count=n, number=int(f * 100)))
+            return
         self.bar.setValue(int(f * 1000))
         self.status_text.setText(tr("Saving… {number} %", number=int(f * 100)))
+
+    def _also_done(self, ok: bool, path: str, msg: str) -> bool:
+        """A shape saved too has finished: the next one (or the save itself) started. False: it wasn't one."""
+        job = getattr(self, "_saving", None)
+        main = getattr(self, "_also_main", None)
+        if job is None or main is None or job is main:
+            return False
+        if not ok:                                  # (cancelled too): the rest aren't made
+            self._also_todo, self._also_main, self._also_count = [], None, 1
+            self._replacing = None
+            self.cancel_btn.hide()
+            self.save_btn.show()
+            self.save_as_btn.show()
+            self.bar.hide()
+            self._save_ui()
+            made = len(self._also_made)
+            self._said(msg + (" " + trn("{n} other shape was saved before it.",
+                                        "{n} other shapes were saved before it.", made) if made else ""), "bad")
+            return True
+        for p in [p for p in (self.exporter.saved or [path]) if os.path.exists(p)] or [path]:
+            self._also_made.append(p)
+            padlog.write(p, self._inputs_after(padlog.read(job.source), job, self.exporter.made_parts, p))
+            self.library.add(p)
+        self._start(self._also_todo.pop(0) if self._also_todo else main)
+        return True
+
+    def _also_note(self) -> str:
+        """After the save itself, the other shapes' files named (" Also saved: …"), and the series over."""
+        made = list(getattr(self, "_also_made", []) or [])
+        self._also_made, self._also_main, self._also_count = [], None, 1
+        if not made:
+            return ""
+        return " " + tr("Also saved: {names}.", names=", ".join(Path(p).name for p in made))
 
     def _said(self, text: str, role: str):
         self.status_text.setText(text)
@@ -2492,6 +2773,8 @@ class Editor(QWidget, EditorExtras):
         self.status_text.style().polish(self.status_text)
 
     def _exported(self, ok: bool, path: str, msg: str):
+        if self._also_done(ok, path, msg):
+            return
         self.cancel_btn.hide()
         self.save_btn.show()
         self.save_as_btn.show()
@@ -2506,10 +2789,11 @@ class Editor(QWidget, EditorExtras):
             saved = [p for p in (self.exporter.saved or [path]) if os.path.exists(p)] or [path]
             self._last_saved = path
             size = sum(os.path.getsize(p) for p in saved if os.path.exists(p))
+            also = self._also_note()
             if len(saved) > 1:
-                self._said(tr("Saved {count} files, one for each track ({size_text})", count=len(saved), size_text=size_text(size)), "good")
+                self._said(tr("Saved {count} files, one for each track ({size_text})", count=len(saved), size_text=size_text(size)) + also, "good")
             else:
-                self._said(tr("Saved as {name} ({size_text})", name=Path(path).name, size_text=size_text(size)), "good")
+                self._said(tr("Saved as {name} ({size_text})", name=Path(path).name, size_text=size_text(size)) + also, "good")
             for w in self.res_row:
                 w.show()
             job = getattr(self, "_saving", None)
@@ -2519,7 +2803,8 @@ class Editor(QWidget, EditorExtras):
             for p in saved:
                 self.library.add(p)
         else:
-            self._said(msg, "bad")
+            also = self._also_note()
+            self._said(msg + (" " + tr("The other shapes were saved.") if also else ""), "bad")
 
     # ---------------------------------------------------------------- saving over the clip
     def _swap_in(self, repl: tuple, made: str):
@@ -2569,6 +2854,7 @@ class Editor(QWidget, EditorExtras):
         text = tr("Saved over the clip ({size_text}).", size_text=size_text(size))
         if st["recycled"]:
             text += " " + tr("The old one is in the Recycle Bin.")
+        text += self._also_note()
         self._last_saved = final
         if st["here"] and (self.item is None or os.path.normcase(self.item.path) == os.path.normcase(old)):
             self.load(final)                    # the clip as it is now, to go on from
@@ -2594,6 +2880,7 @@ class Editor(QWidget, EditorExtras):
                       "{name}.", name=keep.name)
         except OSError:
             text = tr("The clip couldn't be replaced: is it open in another program?")
+        text += self._also_note()
         if st["here"] and os.path.exists(old) and self.item is not None and \
                 os.path.normcase(self.item.path) == os.path.normcase(old):
             self._reload_player(min(self.tv.pos, self.seq.length), True)
@@ -2715,6 +3002,7 @@ class ClipsPage(QWidget):
     goCapture = Signal()
     goOpen = Signal(str)                    # Open in its menu: the window shows the Clips page with it
     pendingChanged = Signal()               # deleted (waiting for the Recycle Bin) or undone: other lists follow
+    _later = Signal(object)                 # work done on a worker thread, finished here
 
     def __init__(self, settings, library, notify):
         super().__init__()
@@ -2818,6 +3106,9 @@ class ClipsPage(QWidget):
         self._batch_n = 0
         self._batch_saved: list[str] = []
         self._batch_failed = 0
+        self._for_discord = False               # the save under way is Copy for Discord: copied when it's done
+        self._retagging = False
+        self._later.connect(lambda fn: fn(), Qt.ConnectionType.QueuedConnection)
         self.editor.deleteRequested.connect(lambda p: self.delete([p]))
         self.stack.addWidget(self.editor)
 
@@ -3058,6 +3349,19 @@ class ClipsPage(QWidget):
         a_phone.setEnabled(one)
         k = lambda key: "\t" + hotkeys.tip(self.s, key) if self.s[key] else ""   # noqa: E731
         a_copy = m.addAction(theme.icon("copy"), tr("Copy") + ("" if one else f" {len(paths)} files") + k("key_clips_copy"))
+        video = one and item.kind not in ("screenshot", "audio") and item.ext != ".gif"
+        a_discord = m.addAction(theme.icon("copy"), tr("Copy for Discord"))
+        a_discord.setToolTip(tr("A copy small enough for Discord, in H.264 with one sound track, so it plays on phones "
+                                "too; copied, to paste in a chat"))
+        a_discord.setVisible(video)
+        a_discord.setEnabled(video and not self.batch.busy and not self._batch)
+        apple = [p for p in paths if p not in self.pending and exporter.needs_apple_tag(p)]
+        a_apple = m.addAction(theme.icon("phone"), tr("Make playable on iPhones and Macs") if len(apple) < 2 else
+                              tr("Make {count} playable on iPhones and Macs", count=len(apple)))
+        a_apple.setToolTip(tr("HEVC marked the way Apple's players need: nothing is encoded again, nothing about the "
+                              "picture or sound changes"))
+        a_apple.setVisible(bool(apple))
+        a_apple.setEnabled(bool(apple) and not self._retagging)
         joinable = self._joinable(paths)
         a_join = m.addAction(theme.icon("join"), tr("Join into one video") if len(joinable) < 2 else
                              tr("Join {count} into one video", count=len(joinable)))
@@ -3106,6 +3410,10 @@ class ClipsPage(QWidget):
             self.send_to_phone(item)
         elif got is a_copy:
             self._copy(paths)
+        elif got is a_discord:
+            self.copy_for_discord(item)
+        elif got is a_apple:
+            self.make_apple_playable(apple)
         elif got is a_join:
             self._join(joinable)
         elif got is a_fade:
@@ -3184,11 +3492,69 @@ class ClipsPage(QWidget):
         self._batch, self._batch_n, self._batch_saved, self._batch_failed = jobs, len(jobs), [], 0
         self._batch_next()
 
+    def copy_for_discord(self, item):
+        """The whole clip saved For sharing to Discord (your Nitro's size if that's chosen), one sound track (the first:
+        PC sound and microphone together), then copied: Discord's phone apps may not play HEVC or AV1, and a phone
+        plays one track anyway."""
+        if item is None or self.batch.busy or self._batch:
+            return
+        job = self._batch_job(item, "share")
+        tgt = self.s["export_target"]
+        job.target = tgt if tgt in ("discord", "nitro_basic", "nitro") else "discord"
+        if len(job.tracks or []) > 1:
+            job.sound = "t:0"
+        if isinstance(exporter.plan(job), str):
+            self.notify(tr("{title} is too long for {name}'s size: open it to save a shorter part.", title=item.title,
+                           name=job.tgt.name), "warn")
+            return
+        self._for_discord = True
+        self._batch, self._batch_n, self._batch_saved, self._batch_failed = [job], 1, [], 0
+        self._batch_next()
+
+    def make_apple_playable(self, paths: list[str]):
+        """HEVC clips marked hvc1 in place (as FFmpeg left them, hev1, earlier versions saved them): copied as they are, one after
+        another, on a worker thread."""
+        if not paths or self._retagging:
+            return
+        self._retagging = True
+        n = len(paths)
+        ed = self.editor.item
+        if ed is not None and ed.path in paths and self.stack.currentWidget() is not self.editor:
+            self.editor.unload()                # the player still holds the last clip opened: let it go first
+        self.count.setText(trn("Changing {n} clip…", "Changing {n} clips…", n))
+
+        def work():
+            failed = [p for p in paths if exporter.retag_for_apple(p)]
+
+            def done():
+                self._retagging = False
+                self.refresh()
+                if not failed:
+                    self.notify(trn("Done: it plays on iPhones and Macs now. Nothing about the picture or sound changed.",
+                                    "Done: they play on iPhones and Macs now. Nothing about the picture or sound changed.",
+                                    n), "good")
+                else:
+                    self.notify(trn("{n} clip couldn't be changed: it may be open in the editor or another program.",
+                                    "{n} clips couldn't be changed: they may be open in the editor or another program.",
+                                    len(failed)), "warn")
+            self._later.emit(done)
+        threading.Thread(target=work, daemon=True).start()
+
     def _batch_next(self):
         if not self._batch:
             saved, failed = self._batch_saved, self._batch_failed
             self._batch_n = 0
             self.refresh()
+            if self._for_discord:
+                self._for_discord = False
+                if saved:
+                    copy_file(saved[:1])
+                    first = saved[0]
+                    self.notify(tr("Ready for Discord: paste it in a chat (Ctrl+V). It's H.264 with one sound track, so "
+                                   "it plays on phones too."), "good", tr("Show"), lambda: show_in_folder(first))
+                elif failed:
+                    self.notify(tr("The copy for Discord couldn't be made."), "bad")
+                return
             if saved:
                 first = saved[0]
                 self.notify(trn("Saved {n} file", "Saved {n} files", len(saved))

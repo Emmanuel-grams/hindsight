@@ -13,4 +13,5 @@ pub mod playback;
 #[cfg(feature = "probe")]
 mod probe;
 pub mod pump;
+pub(crate) mod voice;
 mod win;

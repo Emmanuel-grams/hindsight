@@ -64,6 +64,25 @@ try {
         $src = Get-Item $t.Value -ErrorAction SilentlyContinue | Select-Object -First 1
         if ($src) { Copy-Item $src.FullName "$out\licenses\$($t.Key)" -Force } else { Write-Warning "licence text missing: $($t.Value)" }
     }
+    # and every crate built into egcore.dll, as Cargo.lock pins them: licenses\egcore-crates\<name>-<version>
+    $cargo = "$env:USERPROFILE\.cargo\bin\cargo.exe"
+    $eap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"         # (cargo's notes on stderr aren't errors)
+    $tree = if (Test-Path $cargo) { & $cargo tree --offline --manifest-path "$root\native\egcore\Cargo.toml" -e normal --prefix none 2>$null }
+    $ErrorActionPreference = $eap
+    if (-not $tree) { Write-Warning "cargo tree failed: the crates' licence texts are missing" }
+    $seen = @{}
+    foreach ($line in $tree) {
+        if ($line -notmatch '^([A-Za-z0-9_-]+) v([0-9][^ ]*)') { continue }
+        $id = "$($Matches[1])-$($Matches[2])"
+        if ($Matches[1] -eq "egcore" -or $seen[$id]) { continue }
+        $seen[$id] = $true
+        $dir = Get-Item "$crates\$id" -ErrorAction SilentlyContinue | Select-Object -First 1
+        $files = if ($dir) { Get-ChildItem $dir.FullName -File | Where-Object { $_.Name -match '^(licen[cs]e|copying|copyright|notice|unlicense)' } }
+        if (-not $files) { Write-Warning "licence text missing: crate $id"; continue }
+        New-Item -ItemType Directory -Force "$out\licenses\egcore-crates\$id" | Out-Null
+        $files | Copy-Item -Destination "$out\licenses\egcore-crates\$id" -Force
+    }
     @"
 FFmpeg (bin\ffmpeg.exe and its DLLs) is the GPL build from https://github.com/BtbN/FFmpeg-Builds, under the GNU GPL 3;
 its source is at https://github.com/FFmpeg/FFmpeg. libmpv (bin\libmpv-2.dll) is from
@@ -71,8 +90,9 @@ https://github.com/shinchiro/mpv-winbuild-cmake, under the GNU GPL 2 or later; i
 Qt and PySide6 are under the GNU LGPL 3 (https://www.qt.io/licensing). Hindsight itself is under the GNU GPL 3 (LICENSE.txt).
 bin\egcore.dll is Hindsight's own, written in Rust (native\egcore). Built into it: Rust's standard library (MIT or
 Apache 2.0, rust-*.txt), Microsoft's windows, windows-core and windows-sys crates (MIT or Apache 2.0, windows-rs-MIT.txt),
-libm (MIT, libm.txt) and the GNU toolchain's libgcc (GNU GPL 3 with the GCC Runtime Library Exception,
-libgcc-GCC-exception-3.1.txt).
+libm (MIT, libm.txt), nnnoiseless (Xiph's RNNoise in Rust, BSD 3-clause) with rustfft and the crates it uses (MIT or
+Apache 2.0), and the GNU toolchain's libgcc (GNU GPL 3 with the GCC Runtime Library Exception,
+libgcc-GCC-exception-3.1.txt). Each crate's own licence texts are in egcore-crates.
 whisper.cpp (bin\whisper) is from https://github.com/ggml-org/whisper.cpp, under the MIT licence.
 The noise model for voices (bin\bd.rnnn) is from https://github.com/GregorR/rnnoise-models, whose author says it isn't
 subject to copyright. The camera's person model (bin\rvm_mobilenetv3_fp16.onnx) is Robust Video Matting,

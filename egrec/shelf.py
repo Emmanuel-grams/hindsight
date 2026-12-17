@@ -246,7 +246,8 @@ class ShelfPanel(QWidget):
 class NameDialog(QDialog):
     """A name for a collection (a new one, or another for one there is)."""
 
-    def __init__(self, parent, title: str, verb: str, name: str = "", taken=lambda n: False):
+    def __init__(self, parent, title: str, verb: str, name: str = "", taken=lambda n: False, hint: str = "",
+                 taken_text: str = ""):
         super().__init__(parent, Qt.WindowType.Dialog | Qt.WindowType.WindowTitleHint | Qt.WindowType.WindowCloseButtonHint)
         self.setWindowTitle(title)
         self.taken = taken
@@ -256,7 +257,8 @@ class NameDialog(QDialog):
         lay.addWidget(theme.label(tr("Name"), "Strong"))
         self.edit = QLineEdit(name)
         self.edit.setMaxLength(60)
-        self.edit.setPlaceholderText(tr("Best of, Funny, To post…"))
+        self.edit.setPlaceholderText(hint or tr("Best of, Funny, To post…"))
+        self.taken_text = taken_text
         self.edit.setAccessibleName(tr("Name"))
         self.edit.selectAll()
         self.edit.setMinimumWidth(320)
@@ -288,7 +290,7 @@ class NameDialog(QDialog):
         if not name:
             msg = tr("Type a name.")
         elif self.taken(name):
-            msg = tr("There's a collection with that name already.")
+            msg = self.taken_text or tr("There's a collection with that name already.")
         else:
             self.name = name
             self.accept()

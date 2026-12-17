@@ -96,6 +96,8 @@ DEFAULTS = {
     "duck": False,                  # PC sound lower while the microphone is heard (in the mix track only)
     "mic_monitor": False,           # hear the microphone on Windows' default output while capture runs
     "mic_monitor_volume": 100,
+    "mic_hear_volume": 100,         # the Microphone page's Hear yourself (on only while the page is shown, never kept)
+    "mic_hear_filters": False,      # ...with the microphone's filters on (else as the microphone sends it)
     "mic2": False,                  # a second microphone: on a track of its own, and in the mix
     "mic2_device": "",
     "mic2_volume": 100,
@@ -180,8 +182,9 @@ DEFAULTS = {
     "export_preset": "copy",        # copy | high | share | gif
     "export_target": "discord",     # exporter.TARGETS
     "export_mb": 20,                # the size for "custom"
-    "export_shape": "keep",         # keep | vertical
-    "export_fill": "crop",          # vertical: crop | blur
+    "export_shape": "keep",         # keep | vertical | square | portrait (edits.SHAPES)
+    "export_fill": "crop",          # framed to a shape: crop | blur | bars | split (edits.FILLS)
+    "export_split": [],             # split: [top box, bottom box, the top's share of the height]; [] the first layout
     "export_speed": 1.0,
     "gif_width": 480,
     "gif_fps": 15,
@@ -196,7 +199,17 @@ DEFAULTS = {
     "editor_fold_zoom": False,      # the clip editor's folding sections, open or closed
     "editor_fold_colour": False,
     "editor_fold_text": False,
+    "editor_fold_pics": False,
     "editor_fold_hide": False,
+    "editor_fold_crop": False,
+    "editor_fold_pauses": False,
+    "editor_looks": [],             # looks of your own: [{"name", "values"}] (the shape, fill, captions, cuts, bar, words)
+    "title_style": {},              # new words on the video look like this: {"look", "colour", "size", "move", "font", "bold"}
+    "captions_look": "line",        # line | words: a line at a time, or word by word on the video (edits.CAPTION_LOOKS)
+    "captions_colour": "#FFD400",   # word by word: the word being said
+    "captions_y": 70,               # word by word: their middle, in % of the height
+    "captions_size": 85,            # word by word: in thousandths of the video's shorter side
+    "captions_font": "",            # a font's family; "": Hindsight's own (EG Tessel)
     "editor_fold_logo": False,
     "editor_fold_captions": False,
     "editor_fold_inputs": False,
@@ -205,6 +218,9 @@ DEFAULTS = {
     "inputs_lines": 12,
     "inputs_counts": True,          # how many frames each line lasted
     "captions_burn": False,         # captions drawn on the picture, not a track viewers can turn off
+    "editor_sfx_dir": "",                   # where the last sound effect came from
+    "editor_pics_dir": "",                  # where the last picture on the video came from
+    "editor_fonts_dir": "",                 # where the last font file added came from
     "editor_music_dir": "",         # where music under a clip was last chosen from
     "editor_lut_dir": "",           # where a colour look (.cube) was last chosen from
     "editor_save_dir": "",          # where the editor's Save as last saved to
